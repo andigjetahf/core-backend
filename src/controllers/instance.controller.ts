@@ -117,12 +117,32 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
     }
 
     // Core-Backend pre-determines / resolves the optimal Proxmox node (pms1, pms2, pms3) for this user & challenge
-    const placement = await nodePlacementService.resolveTargetNodeForChallenge(req.user.id, {
-      runtimeType: challenge.runtimeType || 'PROXMOX_CT',
-      proxmoxNode: challenge.proxmoxNode || 'AUTO',
-      ramMB: challenge.ramMB || 1024,
-      diskGB: challenge.diskGB || 8,
-    });
+    // Wrapped in try-catch so a DB schema mismatch (missing columns) or ChallengeHoste connectivity issue
+    // never hard-crashes the whole /start endpoint before we even attempt provisioning.
+    let placement: { recommendedNode: string; source: string; reason: string; nodes: any[] };
+    try {
+      placement = await nodePlacementService.resolveTargetNodeForChallenge(req.user.id, {
+        runtimeType: challenge.runtimeType || 'PROXMOX_CT',
+        proxmoxNode: challenge.proxmoxNode || 'AUTO',
+        ramMB: challenge.ramMB || 1024,
+        diskGB: challenge.diskGB || 8,
+      });
+    } catch (placementErr: any) {
+      console.warn(
+        `[InstanceController] Node placement service failed (${placementErr?.message}) — using challenge default node.`
+      );
+      // Graceful fallback: use whatever the challenge has configured
+      const fallbackNode =
+        challenge.proxmoxNode && challenge.proxmoxNode !== 'AUTO'
+          ? challenge.proxmoxNode
+          : 'pms1';
+      placement = {
+        recommendedNode: challenge.runtimeType === 'DOCKER' ? 'docker' : fallbackNode,
+        source: 'FAILOVER',
+        reason: `Placement service unavailable — using configured node: ${fallbackNode}`,
+        nodes: [],
+      };
+    }
 
     console.log(
       `[InstanceController] Node placement for user ${req.user.username} -> ${placement.recommendedNode} (${placement.source}: ${placement.reason})`
@@ -148,46 +168,98 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
     const expiresAt = new Date(Date.now() + config.instanceTtlMinutes * 60 * 1000);
     const resolvedContainerId = spawnResult.containerId || null;
 
-    const instance = await prisma.instance.create({
-      data: {
-        userId: req.user.id,
-        challengeId: challenge.id,
-        vmid: spawnResult.vmid ?? undefined,
-        proxmoxNode: spawnResult.proxmoxNode ?? undefined,
-        ipAddress: spawnResult.ipAddress ?? undefined,
-        connectionUrl: spawnResult.connectionUrl ?? spawnResult.hostUrl,
-        containerId: resolvedContainerId ?? undefined,
-        containerName: spawnResult.containerName,
-        subdomain: spawnResult.subdomain,
-        hostUrl: spawnResult.hostUrl,
-        remoteNodeIp:
-          spawnResult.ipAddress ||
-          (spawnResult.proxmoxNode ? `${spawnResult.proxmoxNode}.ctf.local` : '192.168.200.15'),
-        internalPort: spawnResult.internalPort || challenge.internalPort,
-        status: InstanceStatus.RUNNING,
-        expiresAt,
-      },
-      include: {
-        challenge: {
-          select: {
-            id: true,
-            slug: true,
-            name: true,
-            category: true,
-            difficulty: true,
-            points: true,
-            runtimeType: true,
-            proxmoxNode: true,
-            cpuCores: true,
-            ramMB: true,
-            diskGB: true,
-            storagePool: true,
-            connectionType: true,
-            internalPort: true,
+    // Build the full data payload (requires DB migration with Proxmox columns)
+    const remoteIp =
+      spawnResult.ipAddress ||
+      (spawnResult.proxmoxNode ? `${spawnResult.proxmoxNode}.ctf.local` : '192.168.200.15');
+
+    // Try the full Prisma write (needs new columns); if DB is not migrated yet fall back to base columns only
+    let instance: any;
+    try {
+      instance = await prisma.instance.create({
+        data: {
+          userId: req.user.id,
+          challengeId: challenge.id,
+          vmid: spawnResult.vmid ?? undefined,
+          proxmoxNode: spawnResult.proxmoxNode ?? undefined,
+          ipAddress: spawnResult.ipAddress ?? undefined,
+          connectionUrl: spawnResult.connectionUrl ?? spawnResult.hostUrl,
+          containerId: resolvedContainerId ?? undefined,
+          containerName: spawnResult.containerName,
+          subdomain: spawnResult.subdomain,
+          hostUrl: spawnResult.hostUrl,
+          remoteNodeIp: remoteIp,
+          internalPort: spawnResult.internalPort || challenge.internalPort,
+          status: InstanceStatus.RUNNING,
+          expiresAt,
+        },
+        include: {
+          challenge: {
+            select: {
+              id: true,
+              slug: true,
+              name: true,
+              category: true,
+              difficulty: true,
+              points: true,
+              runtimeType: true,
+              proxmoxNode: true,
+              cpuCores: true,
+              ramMB: true,
+              diskGB: true,
+              storagePool: true,
+              connectionType: true,
+              internalPort: true,
+            },
           },
         },
-      },
-    });
+      });
+    } catch (dbErr: any) {
+      // If DB column is missing (not yet migrated), try without Proxmox-specific columns
+      const isColumnMissing =
+        dbErr?.message?.includes('column') ||
+        dbErr?.code === 'P2022' ||
+        dbErr?.code === 'P2009';
+      if (!isColumnMissing) throw dbErr;
+
+      console.warn(
+        `[InstanceController] DB missing Proxmox columns (run prisma db push). Writing with base columns only. Error: ${dbErr?.message}`
+      );
+      instance = await prisma.instance.create({
+        data: {
+          userId: req.user.id,
+          challengeId: challenge.id,
+          containerId: resolvedContainerId ?? undefined,
+          containerName: spawnResult.containerName,
+          subdomain: spawnResult.subdomain,
+          hostUrl: spawnResult.hostUrl,
+          remoteNodeIp: remoteIp,
+          internalPort: spawnResult.internalPort || challenge.internalPort,
+          status: InstanceStatus.RUNNING,
+          expiresAt,
+        },
+        include: {
+          challenge: {
+            select: {
+              id: true,
+              slug: true,
+              name: true,
+              category: true,
+              difficulty: true,
+              points: true,
+              runtimeType: true,
+              proxmoxNode: true,
+              cpuCores: true,
+              ramMB: true,
+              diskGB: true,
+              storagePool: true,
+              connectionType: true,
+              internalPort: true,
+            },
+          },
+        },
+      });
+    }
 
     res.status(201).json({ instance, placement });
   } catch (err: any) {
