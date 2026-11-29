@@ -15,6 +15,7 @@ export const listChallenges = async (_req: Request, res: Response): Promise<void
         points: true,
         runtimeType: true,
         proxmoxNode: true,
+        templateNode: true,
         templateId: true,
         cpuCores: true,
         ramMB: true,

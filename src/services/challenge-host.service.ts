@@ -15,6 +15,21 @@ export interface ProvisionResponse {
   runtimeType: string;
 }
 
+export interface ProxmoxNodeTelemetry {
+  node: string;
+  status: string;
+  cpuPercent: number;
+  maxCpu: number;
+  ramUsedMB: number;
+  ramTotalMB: number;
+  freeRamMB: number;
+  diskUsedGB: number;
+  diskTotalGB: number;
+  freeDiskGB: number;
+  activeGuests: number;
+  uptime: number;
+}
+
 export class ChallengeHostService {
   private baseUrl: string;
 
@@ -22,8 +37,40 @@ export class ChallengeHostService {
     this.baseUrl = config.challengeHostUrl.replace(/\/+$/, '');
   }
 
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  async getNodeMetrics(): Promise<ProxmoxNodeTelemetry[]> {
+    const response = await axios.get<ProxmoxNodeTelemetry[]>(`${this.baseUrl}/api/nodes/metrics`, {
+      timeout: 8000,
+    });
+    return Array.isArray(response.data) ? response.data : [];
+  }
+
+  async getNodes(): Promise<any[]> {
+    const response = await axios.get<any[]>(`${this.baseUrl}/api/nodes`, {
+      timeout: 8000,
+    });
+    return Array.isArray(response.data) ? response.data : [];
+  }
+
+  async getTemplates(): Promise<any[]> {
+    const response = await axios.get<any[]>(`${this.baseUrl}/api/templates`, {
+      timeout: 10000,
+    });
+    return Array.isArray(response.data) ? response.data : [];
+  }
+
+  async getStorages(): Promise<any[]> {
+    const response = await axios.get<any[]>(`${this.baseUrl}/api/storages`, {
+      timeout: 8000,
+    });
+    return Array.isArray(response.data) ? response.data : [];
+  }
+
   /**
-   * Delegates provisioning of Proxmox CT/VM or Docker container to ChallengeHoste (VM 5, 192.168.200.15:5050)
+   * Delegates provisioning of Proxmox CT/VM or Docker container to ChallengeHoste (Container 119, 192.168.200.15:5050)
    */
   async provision(
     userId: string,
@@ -34,6 +81,7 @@ export class ChallengeHostService {
       name: string;
       runtimeType: string;
       proxmoxNode: string;
+      templateNode?: string | null;
       templateId: number;
       cpuCores: number;
       ramMB: number;
@@ -45,7 +93,9 @@ export class ChallengeHostService {
     }
   ): Promise<ProvisionResponse> {
     try {
-      console.log(`[ChallengeHostService] Forwarding provision request to ChallengeHoste at ${this.baseUrl}...`);
+      console.log(
+        `[ChallengeHostService] Forwarding provision request to ChallengeHoste (${this.baseUrl}) -> TargetNode: ${challenge.proxmoxNode}, Runtime: ${challenge.runtimeType}...`
+      );
       const response = await axios.post<ProvisionResponse>(
         `${this.baseUrl}/api/provision`,
         {
@@ -53,7 +103,7 @@ export class ChallengeHostService {
           username,
           challenge,
         },
-        { timeout: 45000 }
+        { timeout: 115000 }
       );
 
       return response.data;
@@ -62,10 +112,6 @@ export class ChallengeHostService {
         `[ChallengeHostService] ChallengeHoste API call failed (${err?.message}). Attempting Docker fallback if applicable...`
       );
 
-      // Fall back to direct Docker if:
-      // 1. Challenge runtimeType is DOCKER (or undefined)
-      // 2. ChallengeHoste orchestrator returned HTTP 5xx (e.g. Proxmox down/misconfigured) or is unreachable (ECONNREFUSED/ETIMEDOUT)
-      //    AND the challenge has a dockerImage configured.
       const isNetworkOrServerError =
         err?.code === 'ECONNREFUSED' ||
         err?.code === 'ETIMEDOUT' ||
@@ -75,7 +121,7 @@ export class ChallengeHostService {
       const isDockerFallback =
         challenge.runtimeType === 'DOCKER' ||
         !challenge.runtimeType ||
-        (isNetworkOrServerError && Boolean(challenge.dockerImage));
+        (isNetworkOrServerError && Boolean(challenge.dockerImage) && challenge.runtimeType === 'DOCKER');
 
       if (isDockerFallback && challenge.dockerImage) {
         console.warn('[ChallengeHostService] Falling back to direct Docker provisioning...');
@@ -108,7 +154,7 @@ export class ChallengeHostService {
   }
 
   /**
-   * Delegates deprovisioning of an instance to ChallengeHoste (stops & deletes VM/CT or Docker container)
+   * Delegates deprovisioning of an instance to ChallengeHoste (stops & purges VM/CT from disk or Docker container)
    */
   async deprovision(params: {
     vmid?: number | null;
@@ -118,14 +164,13 @@ export class ChallengeHostService {
     containerName?: string | null;
   }): Promise<void> {
     try {
-      await axios.post(`${this.baseUrl}/api/deprovision`, params, { timeout: 20000 });
+      await axios.post(`${this.baseUrl}/api/deprovision`, params, { timeout: 45000 });
     } catch (err: any) {
       console.warn(`[ChallengeHostService] Deprovision call to ChallengeHoste failed: ${err?.message}`);
-      // Fallback: try dockerService destroy directly if containerId exists
       if (params.containerId && !params.vmid) {
         try {
           await dockerService.destroyInstance(params.containerId);
-        } catch (dockErr) {
+        } catch {
           // ignore
         }
       }

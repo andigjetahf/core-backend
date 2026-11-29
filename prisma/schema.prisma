@@ -23,16 +23,18 @@ enum InstanceStatus {
 }
 
 model User {
-  id           String       @id @default(uuid())
-  username     String       @unique
-  email        String       @unique
-  displayName  String
-  role         Role         @default(USER)
-  createdAt    DateTime     @default(now())
-  updatedAt    DateTime     @updatedAt
-  instances    Instance[]
-  submissions  Submission[]
-  sessions     Session[]
+  id            String       @id @default(uuid())
+  username      String       @unique
+  email         String       @unique
+  displayName   String
+  role          Role         @default(USER)
+  preferredNode String       @default("AUTO") // AUTO, pms1, pms2, pms3
+  assignedNode  String?      // Pre-determined optimal Proxmox node for this user
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+  instances     Instance[]
+  submissions   Submission[]
+  sessions      Session[]
 
   @@map("users")
 }
@@ -62,7 +64,8 @@ model Challenge {
   
   // Runtime & Orchestration
   runtimeType    String       @default("PROXMOX_CT") // PROXMOX_CT, PROXMOX_VM, DOCKER
-  proxmoxNode    String       @default("pms1")       // pms1, pms2, pms3
+  proxmoxNode    String       @default("AUTO")       // AUTO, pms1, pms2, pms3
+  templateNode   String?                             // Source Proxmox node hosting templateId
   templateId     Int          @default(101)          // Source VMID/CTID to clone from
   cpuCores       Int          @default(1)            // CPU cores allocated
   ramMB          Int          @default(1024)         // RAM in MB

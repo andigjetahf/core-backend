@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { Role } from '@prisma/client';
 import { prisma } from '../lib/prisma';
+import { nodePlacementService } from '../services/node-placement.service';
 
 interface UpsertUserBody {
   id: string;
@@ -18,8 +19,7 @@ export const upsertUser = async (req: Request, res: Response): Promise<void> => 
     return;
   }
 
-  const role: Role =
-    body.role === 'ADMIN' ? Role.ADMIN : Role.USER;
+  const role: Role = body.role === 'ADMIN' ? Role.ADMIN : Role.USER;
 
   try {
     const user = await prisma.user.upsert({
@@ -39,7 +39,18 @@ export const upsertUser = async (req: Request, res: Response): Promise<void> => 
       },
     });
 
-    res.status(200).json({ user });
+    // Pre-determine the optimal Proxmox node (pms1, pms2, pms3) for this user on sync
+    const placement = await nodePlacementService
+      .evaluateAndAssignUserNode(user.id)
+      .catch(() => null);
+
+    res.status(200).json({
+      user: {
+        ...user,
+        assignedNode: placement?.recommendedNode ?? user.assignedNode,
+      },
+      nodeRecommendation: placement,
+    });
   } catch (err) {
     console.error('[UserController] upsertUser error:', err);
     res.status(500).json({ error: 'Failed to sync user' });
@@ -74,6 +85,10 @@ export const getMe = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    const placement = await nodePlacementService
+      .evaluateAndAssignUserNode(user.id)
+      .catch(() => null);
+
     res.status(200).json({
       user: {
         id: user.id,
@@ -81,11 +96,14 @@ export const getMe = async (req: Request, res: Response): Promise<void> => {
         email: user.email,
         displayName: user.displayName,
         role: user.role,
+        preferredNode: user.preferredNode,
+        assignedNode: placement?.recommendedNode ?? user.assignedNode,
         createdAt: user.createdAt,
         updatedAt: user.updatedAt,
         activeInstanceCount: user._count.instances,
         submissionCount: user._count.submissions,
       },
+      nodeRecommendation: placement,
     });
   } catch (err) {
     console.error('[UserController] getMe error:', err);

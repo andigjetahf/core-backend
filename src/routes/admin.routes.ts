@@ -9,6 +9,7 @@ import {
   listUsers,
   createUser,
   updateUser,
+  rebalanceUserNodes,
   deleteUser,
   listAdminChallenges,
   createChallenge,
@@ -28,9 +29,10 @@ router.get('/instances', listAllInstances);
 router.delete('/instances/:id', killInstance);
 router.get('/scoreboard', getScoreboard);
 
-// User Management CRUD
+// User Management CRUD & Per-User Node Placement
 router.get('/users', listUsers);
 router.post('/users', createUser);
+router.post('/users/rebalance', rebalanceUserNodes);
 router.put('/users/:id', updateUser);
 router.delete('/users/:id', deleteUser);
 

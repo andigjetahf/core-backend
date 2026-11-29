@@ -3,11 +3,20 @@ import { InstanceStatus, Role } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { dockerService } from '../services/docker.service';
 import { challengeHostService } from '../services/challenge-host.service';
+import { nodePlacementService } from '../services/node-placement.service';
 
 interface UserBasic {
   id: string;
   username: string;
   displayName: string;
+}
+
+const VALID_PREFERRED_NODES = new Set(['AUTO', 'pms1', 'pms2', 'pms3']);
+
+function sanitizePreferredNode(val: unknown): string | undefined {
+  if (val === undefined || val === null) return undefined;
+  const trimmed = String(val).trim();
+  return VALID_PREFERRED_NODES.has(trimmed) ? trimmed : 'AUTO';
 }
 
 export const getOverview = async (_req: Request, res: Response): Promise<void> => {
@@ -52,22 +61,22 @@ export const listAllInstances = async (_req: Request, res: Response): Promise<vo
       orderBy: { createdAt: 'desc' },
       include: {
         user: { select: { id: true, username: true, displayName: true, email: true } },
-        challenge: { select: { id: true, slug: true, name: true, category: true } },
+        challenge: { select: { id: true, slug: true, name: true, category: true, runtimeType: true } },
       },
     });
 
-    // Enrich running instances with live Docker stats
     const enriched = await Promise.all(
       instances.map(async (instance: any) => {
         let stats = null;
         if (
           instance.status === InstanceStatus.RUNNING &&
-          instance.containerId
+          instance.containerId &&
+          !instance.vmid
         ) {
           stats = await dockerService.getContainerStats(instance.containerId);
         }
         return { ...instance, stats };
-      }),
+      })
     );
 
     res.status(200).json(enriched);
@@ -83,6 +92,7 @@ export const killInstance = async (req: Request, res: Response): Promise<void> =
   try {
     const instance = await prisma.instance.findUnique({
       where: { id },
+      include: { challenge: { select: { runtimeType: true } } },
     });
 
     if (!instance) {
@@ -95,6 +105,7 @@ export const killInstance = async (req: Request, res: Response): Promise<void> =
         await challengeHostService.deprovision({
           vmid: instance.vmid,
           proxmoxNode: instance.proxmoxNode,
+          runtimeType: instance.challenge?.runtimeType,
           containerId: instance.containerId,
           containerName: instance.containerName,
         });
@@ -103,7 +114,6 @@ export const killInstance = async (req: Request, res: Response): Promise<void> =
       }
     }
 
-    // Permanently remove the instance record so it does not reappear on refresh
     await prisma.instance.delete({
       where: { id },
     });
@@ -125,7 +135,6 @@ export const getScoreboard = async (_req: Request, res: Response): Promise<void>
       take: 20,
     });
 
-    // Enrich with user data
     const userIds = scoreboard.map((s: { userId: string }) => s.userId);
     const users: UserBasic[] = await prisma.user.findMany({
       where: { id: { in: userIds } },
@@ -178,17 +187,40 @@ export const listUsers = async (_req: Request, res: Response): Promise<void> => 
       }),
     ]);
 
+    // Ensure every user without a pre-determined assignedNode gets evaluated seamlessly
+    const unassigned = users.filter((u) => !u.assignedNode);
+    if (unassigned.length > 0) {
+      await nodePlacementService.rebalanceAllUsers().catch(() => null);
+    }
+
+    const refreshedUsers =
+      unassigned.length > 0
+        ? await prisma.user.findMany({
+            orderBy: { createdAt: 'desc' },
+            include: {
+              _count: {
+                select: {
+                  instances: true,
+                  submissions: true,
+                },
+              },
+            },
+          })
+        : users;
+
     const pointsMap = new Map<string, number>();
     for (const p of pointsByUser) {
       pointsMap.set(p.userId, p._sum.points ?? 0);
     }
 
-    const enriched = users.map((u) => ({
+    const enriched = refreshedUsers.map((u) => ({
       id: u.id,
       username: u.username,
       email: u.email,
       displayName: u.displayName,
       role: u.role,
+      preferredNode: u.preferredNode,
+      assignedNode: u.assignedNode,
       createdAt: u.createdAt,
       updatedAt: u.updatedAt,
       instancesCount: u._count.instances,
@@ -205,7 +237,7 @@ export const listUsers = async (_req: Request, res: Response): Promise<void> => 
 
 export const createUser = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { username, email, displayName, role } = req.body;
+    const { username, email, displayName, role, preferredNode } = req.body;
     if (!username || !email || !displayName) {
       res.status(400).json({ error: 'Username, email and display name are required' });
       return;
@@ -214,6 +246,7 @@ export const createUser = async (req: Request, res: Response): Promise<void> => 
     const trimmedUsername = String(username).trim();
     const trimmedEmail = String(email).trim().toLowerCase();
     const trimmedDisplayName = String(displayName).trim();
+    const safePreferred = sanitizePreferredNode(preferredNode) || 'AUTO';
 
     const existing = await prisma.user.findFirst({
       where: {
@@ -232,10 +265,18 @@ export const createUser = async (req: Request, res: Response): Promise<void> => 
         email: trimmedEmail,
         displayName: trimmedDisplayName,
         role: role === 'ADMIN' ? Role.ADMIN : Role.USER,
+        preferredNode: safePreferred,
       },
     });
 
-    res.status(201).json(newUser);
+    const placement = await nodePlacementService
+      .evaluateAndAssignUserNode(newUser.id)
+      .catch(() => null);
+
+    res.status(201).json({
+      ...newUser,
+      assignedNode: placement?.recommendedNode ?? newUser.assignedNode,
+    });
   } catch (err) {
     console.error('[AdminController] createUser error:', err);
     res.status(500).json({ error: 'Failed to create user' });
@@ -245,7 +286,7 @@ export const createUser = async (req: Request, res: Response): Promise<void> => 
 export const updateUser = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { username, email, displayName, role } = req.body;
+    const { username, email, displayName, role, preferredNode } = req.body;
 
     const existing = await prisma.user.findUnique({ where: { id } });
     if (!existing) {
@@ -256,6 +297,7 @@ export const updateUser = async (req: Request, res: Response): Promise<void> => 
     const trimmedUsername = username !== undefined ? String(username).trim() : undefined;
     const trimmedEmail = email !== undefined ? String(email).trim().toLowerCase() : undefined;
     const trimmedDisplayName = displayName !== undefined ? String(displayName).trim() : undefined;
+    const safePreferred = sanitizePreferredNode(preferredNode);
 
     if (trimmedUsername && trimmedUsername !== existing.username) {
       const conflict = await prisma.user.findUnique({ where: { username: trimmedUsername } });
@@ -280,13 +322,31 @@ export const updateUser = async (req: Request, res: Response): Promise<void> => 
         ...(trimmedEmail ? { email: trimmedEmail } : {}),
         ...(trimmedDisplayName ? { displayName: trimmedDisplayName } : {}),
         ...(role !== undefined ? { role: role === 'ADMIN' ? Role.ADMIN : Role.USER } : {}),
+        ...(safePreferred !== undefined ? { preferredNode: safePreferred } : {}),
       },
     });
 
-    res.status(200).json(updated);
+    const placement = await nodePlacementService
+      .evaluateAndAssignUserNode(updated.id)
+      .catch(() => null);
+
+    res.status(200).json({
+      ...updated,
+      assignedNode: placement?.recommendedNode ?? updated.assignedNode,
+    });
   } catch (err) {
     console.error('[AdminController] updateUser error:', err);
     res.status(500).json({ error: 'Failed to update user' });
+  }
+};
+
+export const rebalanceUserNodes = async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const result = await nodePlacementService.rebalanceAllUsers();
+    res.status(200).json({ success: true, ...result });
+  } catch (err) {
+    console.error('[AdminController] rebalanceUserNodes error:', err);
+    res.status(500).json({ error: 'Failed to rebalance user Proxmox nodes' });
   }
 };
 
@@ -301,7 +361,11 @@ export const deleteUser = async (req: Request, res: Response): Promise<void> => 
 
     const user = await prisma.user.findUnique({
       where: { id },
-      include: { instances: true },
+      include: {
+        instances: {
+          include: { challenge: { select: { runtimeType: true } } },
+        },
+      },
     });
 
     if (!user) {
@@ -315,6 +379,7 @@ export const deleteUser = async (req: Request, res: Response): Promise<void> => 
           await challengeHostService.deprovision({
             vmid: inst.vmid,
             proxmoxNode: inst.proxmoxNode,
+            runtimeType: inst.challenge?.runtimeType,
             containerId: inst.containerId,
             containerName: inst.containerName,
           });
@@ -357,6 +422,7 @@ export const listAdminChallenges = async (_req: Request, res: Response): Promise
       points: c.points,
       runtimeType: c.runtimeType,
       proxmoxNode: c.proxmoxNode,
+      templateNode: c.templateNode,
       templateId: c.templateId,
       cpuCores: c.cpuCores,
       ramMB: c.ramMB,
@@ -388,6 +454,7 @@ export const createChallenge = async (req: Request, res: Response): Promise<void
       points,
       runtimeType,
       proxmoxNode,
+      templateNode,
       templateId,
       cpuCores,
       ramMB,
@@ -426,7 +493,8 @@ export const createChallenge = async (req: Request, res: Response): Promise<void
         difficulty: difficulty ? String(difficulty).trim() : 'Medium',
         points: points !== undefined && !isNaN(parseInt(points, 10)) ? parseInt(points, 10) : 500,
         runtimeType: runtimeType ? String(runtimeType).trim() : 'PROXMOX_CT',
-        proxmoxNode: proxmoxNode ? String(proxmoxNode).trim() : 'pms1',
+        proxmoxNode: proxmoxNode ? String(proxmoxNode).trim() : 'AUTO',
+        templateNode: templateNode ? String(templateNode).trim() : null,
         templateId: templateId !== undefined && !isNaN(parseInt(templateId, 10)) ? parseInt(templateId, 10) : 101,
         cpuCores: cpuCores !== undefined && !isNaN(parseInt(cpuCores, 10)) ? parseInt(cpuCores, 10) : 1,
         ramMB: ramMB !== undefined && !isNaN(parseInt(ramMB, 10)) ? parseInt(ramMB, 10) : 1024,
@@ -457,6 +525,7 @@ export const updateChallenge = async (req: Request, res: Response): Promise<void
       points,
       runtimeType,
       proxmoxNode,
+      templateNode,
       templateId,
       cpuCores,
       ramMB,
@@ -496,6 +565,7 @@ export const updateChallenge = async (req: Request, res: Response): Promise<void
         ...(points !== undefined && !isNaN(parseInt(points, 10)) ? { points: parseInt(points, 10) } : {}),
         ...(runtimeType !== undefined ? { runtimeType: String(runtimeType).trim() } : {}),
         ...(proxmoxNode !== undefined ? { proxmoxNode: String(proxmoxNode).trim() } : {}),
+        ...(templateNode !== undefined ? { templateNode: templateNode ? String(templateNode).trim() : null } : {}),
         ...(templateId !== undefined && !isNaN(parseInt(templateId, 10)) ? { templateId: parseInt(templateId, 10) } : {}),
         ...(cpuCores !== undefined && !isNaN(parseInt(cpuCores, 10)) ? { cpuCores: parseInt(cpuCores, 10) } : {}),
         ...(ramMB !== undefined && !isNaN(parseInt(ramMB, 10)) ? { ramMB: parseInt(ramMB, 10) } : {}),
@@ -534,6 +604,7 @@ export const deleteChallenge = async (req: Request, res: Response): Promise<void
           await challengeHostService.deprovision({
             vmid: inst.vmid,
             proxmoxNode: inst.proxmoxNode,
+            runtimeType: challenge.runtimeType,
             containerId: inst.containerId,
             containerName: inst.containerName,
           });
@@ -554,99 +625,73 @@ export const deleteChallenge = async (req: Request, res: Response): Promise<void
 
 export const getProxmoxNodes = async (_req: Request, res: Response): Promise<void> => {
   try {
-    const response = await fetch(`${challengeHostService['baseUrl']}/api/nodes`, {
-      method: 'GET',
-      headers: { 'Content-Type': 'application/json' },
-    });
+    const evaluations = await nodePlacementService.getClusterEvaluation();
+    const formatted = evaluations.map((e, index) => ({
+      id: e.node,
+      name: `${e.node} (${e.status})`,
+      status: e.status,
+      cpuPercent: e.cpuPercent,
+      maxCpu: e.maxCpu,
+      ramUsedMB: e.ramUsedMB,
+      ramTotalMB: e.ramTotalMB,
+      freeRamMB: e.freeRamMB,
+      diskUsedGB: e.diskUsedGB,
+      diskTotalGB: e.diskTotalGB,
+      freeDiskGB: e.freeDiskGB,
+      activeLabs: e.activeCtfInstances,
+      activeGuests: e.activeGuests,
+      preAssignedUsers: e.preAssignedUsers,
+      healthScore: e.score,
+      isRecommended: index === 0 && e.status === 'online',
+      reason: e.reason,
+    }));
 
-    if (response.ok) {
-      const liveNodes: any = await response.json();
-      if (Array.isArray(liveNodes) && liveNodes.length > 0) {
-        const formatted = liveNodes.map((n: any) => ({
-          id: n.node || n.id,
-          name: `${n.node || n.id} (${n.status || 'online'})`,
-          status: n.status || 'online',
-        }));
-        res.status(200).json(formatted);
-        return;
-      }
-    }
-
-    const nodes = [
-      { id: 'pms1', name: 'pms1 (online)', status: 'online' },
-      { id: 'pms2', name: 'pms2 (online)', status: 'online' },
-      { id: 'pms3', name: 'pms3 (online)', status: 'online' },
-    ];
-    res.status(200).json(nodes);
+    res.status(200).json(formatted);
   } catch (err) {
-    const nodes = [
+    res.status(200).json([
       { id: 'pms1', name: 'pms1 (online)', status: 'online' },
       { id: 'pms2', name: 'pms2 (online)', status: 'online' },
       { id: 'pms3', name: 'pms3 (online)', status: 'online' },
-    ];
-    res.status(200).json(nodes);
+    ]);
   }
 };
 
 export const getProxmoxTemplates = async (_req: Request, res: Response): Promise<void> => {
   try {
-    const response = await fetch(`${challengeHostService['baseUrl']}/api/templates`, {
-      method: 'GET',
-      headers: { 'Content-Type': 'application/json' },
-    });
-
-    if (response.ok) {
-      const templates = await response.json();
-      if (Array.isArray(templates) && templates.length > 0) {
-        res.status(200).json(templates);
-        return;
-      }
+    const templates = await challengeHostService.getTemplates();
+    if (templates.length > 0) {
+      res.status(200).json(templates);
+      return;
     }
-    // Fallback cluster templates
-    res.status(200).json([
-      {
-        vmid: 101,
-        name: 'juice-shop-host-A',
-        type: 'PROXMOX_CT',
-        node: 'pms1',
-        status: 'running',
-        isTemplate: false,
-        maxcpu: 1,
-        maxmemMB: 1024,
-        maxdiskGB: 8,
-      },
-    ]);
-  } catch (err) {
-    res.status(200).json([
-      {
-        vmid: 101,
-        name: 'juice-shop-host-A',
-        type: 'PROXMOX_CT',
-        node: 'pms1',
-        status: 'running',
-        isTemplate: false,
-        maxcpu: 1,
-        maxmemMB: 1024,
-        maxdiskGB: 8,
-      },
-    ]);
+  } catch {
+    // Fallback below
   }
+
+  res.status(200).json([
+    {
+      vmid: 101,
+      name: 'juice-shop-host-A',
+      type: 'PROXMOX_CT',
+      node: 'pms1',
+      status: 'running',
+      isTemplate: false,
+      maxcpu: 1,
+      maxmemMB: 1024,
+      maxdiskGB: 8,
+    },
+  ]);
 };
 
 export const getProxmoxStorages = async (_req: Request, res: Response): Promise<void> => {
   try {
-    const response = await fetch(`${challengeHostService['baseUrl']}/api/storages`, {
-      method: 'GET',
-      headers: { 'Content-Type': 'application/json' },
-    });
-
-    if (response.ok) {
-      const storages = await response.json();
+    const storages = await challengeHostService.getStorages();
+    if (storages.length > 0) {
       res.status(200).json(storages);
       return;
     }
-    res.status(200).json([{ storage: 'TrueNas' }, { storage: 'local-lvm' }, { storage: 'local' }]);
-  } catch (err) {
-    res.status(200).json([{ storage: 'TrueNas' }, { storage: 'local-lvm' }, { storage: 'local' }]);
+  } catch {
+    // Fallback below
   }
+
+  res.status(200).json([{ storage: 'TrueNas' }, { storage: 'local-lvm' }, { storage: 'local' }]);
 };
