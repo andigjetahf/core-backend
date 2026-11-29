@@ -29,9 +29,6 @@ export interface ProxmoxNodeTelemetry {
   uptime: number;
 }
 
-// ---------------------------------------------------------------------------
-// Minimal fetch helper (Node 20 has global fetch, no axios needed)
-// ---------------------------------------------------------------------------
 async function fetchJson<T>(
   url: string,
   options: RequestInit & { timeoutMs?: number } = {}
@@ -41,34 +38,32 @@ async function fetchJson<T>(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, { ...rest, signal: controller.signal });
+    const text = await res.text().catch(() => '');
+    let parsed: any = text;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+
     if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      throw Object.assign(new Error(`HTTP ${res.status}: ${body}`), {
-        response: { status: res.status, data: body },
+      const errMsg =
+        typeof parsed === 'object' && parsed !== null
+          ? parsed.details || parsed.error || `HTTP ${res.status}`
+          : text || `HTTP ${res.status}`;
+      throw Object.assign(new Error(`HTTP ${res.status}: ${errMsg}`), {
+        response: { status: res.status, data: parsed },
       });
     }
-    return res.json() as Promise<T>;
+
+    return parsed as T;
   } finally {
     clearTimeout(timer);
   }
 }
 
-// ---------------------------------------------------------------------------
-// Error shape helpers (mirrors axios error codes)
-// ---------------------------------------------------------------------------
-function isNetworkError(err: any): boolean {
-  const msg: string = (err?.message ?? '').toLowerCase();
-  return (
-    err?.name === 'AbortError' ||
-    msg.includes('fetch failed') ||
-    msg.includes('econnrefused') ||
-    msg.includes('enotfound') ||
-    msg.includes('etimedout') ||
-    (typeof err?.response?.status === 'number' && err.response.status >= 500)
-  );
-}
-
-// ---------------------------------------------------------------------------
 export class ChallengeHostService {
   private baseUrl: string;
 
@@ -80,38 +75,54 @@ export class ChallengeHostService {
     return this.baseUrl;
   }
 
+  async getDiagnostic(): Promise<any> {
+    try {
+      return await fetchJson<any>(`${this.baseUrl}/api/diagnostic`, { timeoutMs: 8000 });
+    } catch (err: any) {
+      if (err?.response?.data && typeof err.response.data === 'object') {
+        return err.response.data;
+      }
+      return {
+        connected: false,
+        baseUrl: this.baseUrl,
+        error: `ChallengeHoste (${this.baseUrl}) unreachable: ${err?.message}`,
+      };
+    }
+  }
+
   async getNodeMetrics(): Promise<ProxmoxNodeTelemetry[]> {
     const data = await fetchJson<ProxmoxNodeTelemetry[]>(
       `${this.baseUrl}/api/nodes/metrics`,
-      { timeoutMs: 8000 }
+      { timeoutMs: 10000 }
     );
     return Array.isArray(data) ? data : [];
   }
 
   async getNodes(): Promise<any[]> {
     const data = await fetchJson<any[]>(`${this.baseUrl}/api/nodes`, {
-      timeoutMs: 8000,
+      timeoutMs: 10000,
     });
     return Array.isArray(data) ? data : [];
   }
 
   async getTemplates(): Promise<any[]> {
     const data = await fetchJson<any[]>(`${this.baseUrl}/api/templates`, {
-      timeoutMs: 10000,
+      timeoutMs: 12000,
     });
     return Array.isArray(data) ? data : [];
   }
 
   async getStorages(): Promise<any[]> {
     const data = await fetchJson<any[]>(`${this.baseUrl}/api/storages`, {
-      timeoutMs: 8000,
+      timeoutMs: 10000,
     });
     return Array.isArray(data) ? data : [];
   }
 
   /**
    * Delegates provisioning of Proxmox CT/VM or Docker container to ChallengeHoste
-   * (Container 119, 192.168.200.15:5050)
+   * (Container 119, 192.168.200.15:5050).
+   * NEVER falls back to Docker when runtimeType is PROXMOX_CT or PROXMOX_VM.
    */
   async provision(
     userId: string,
@@ -138,31 +149,18 @@ export class ChallengeHostService {
         `[ChallengeHostService] Forwarding provision request to ChallengeHoste (${this.baseUrl}) -> TargetNode: ${challenge.proxmoxNode}, Runtime: ${challenge.runtimeType}...`
       );
 
-      const data = await fetchJson<ProvisionResponse>(
-        `${this.baseUrl}/api/provision`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId, username, challenge }),
-          timeoutMs: 115000,
-        }
-      );
-
-      return data;
+      return await fetchJson<ProvisionResponse>(`${this.baseUrl}/api/provision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId, username, challenge }),
+        timeoutMs: 115000,
+      });
     } catch (err: any) {
-      console.warn(
-        `[ChallengeHostService] ChallengeHoste API call failed (${err?.message}). Attempting Docker fallback if applicable...`
-      );
-
-      const isDockerFallback =
-        challenge.runtimeType === 'DOCKER' ||
-        !challenge.runtimeType ||
-        (isNetworkError(err) &&
-          Boolean(challenge.dockerImage) &&
-          challenge.runtimeType === 'DOCKER');
-
-      if (isDockerFallback && challenge.dockerImage) {
-        console.warn('[ChallengeHostService] Falling back to direct Docker provisioning...');
+      const isPureDocker = !challenge.runtimeType || challenge.runtimeType === 'DOCKER';
+      if (isPureDocker && challenge.dockerImage) {
+        console.warn(
+          `[ChallengeHostService] ChallengeHoste unavailable for DOCKER runtime (${err?.message}). Falling back to direct VM5 Docker socket...`
+        );
         const fallback = await dockerService.spawnInstance(
           userId,
           username,
@@ -180,14 +178,14 @@ export class ChallengeHostService {
           containerId: fallback.containerId,
           containerName: fallback.containerName,
           subdomain: fallback.subdomain,
-          internalPort: challenge.internalPort,
+          internalPort: fallback.hostPort,
           runtimeType: 'DOCKER',
         };
       }
 
       const detail =
-        err?.response?.data?.details ||
-        err?.response?.data?.error ||
+        (typeof err?.response?.data === 'object' &&
+          (err.response.data.details || err.response.data.error)) ||
         err?.message;
       throw new Error(`ChallengeHoste provisioning error: ${detail}`);
     }
@@ -215,7 +213,6 @@ export class ChallengeHostService {
       console.warn(
         `[ChallengeHostService] Deprovision call to ChallengeHoste failed: ${err?.message}`
       );
-      // Fallback: direct Docker destroy only if no Proxmox VMID (pure Docker instance)
       if (params.containerId && !params.vmid) {
         try {
           await dockerService.destroyInstance(params.containerId);

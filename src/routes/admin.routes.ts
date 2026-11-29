@@ -16,6 +16,7 @@ import {
   updateChallenge,
   deleteChallenge,
   getProxmoxNodes,
+  getProxmoxStatus,
   getProxmoxTemplates,
   getProxmoxStorages,
 } from '../controllers/admin.controller';
@@ -42,6 +43,7 @@ router.post('/challenges', createChallenge);
 router.put('/challenges/:id', updateChallenge);
 router.delete('/challenges/:id', deleteChallenge);
 router.get('/proxmox/nodes', getProxmoxNodes);
+router.get('/proxmox/status', getProxmoxStatus);
 router.get('/proxmox/templates', getProxmoxTemplates);
 router.get('/proxmox/storages', getProxmoxStorages);
 

@@ -644,16 +644,23 @@ export const getProxmoxNodes = async (_req: Request, res: Response): Promise<voi
       healthScore: e.score,
       isRecommended: index === 0 && e.status === 'online',
       reason: e.reason,
+      telemetryLive: e.telemetryLive,
+      telemetryError: e.telemetryError ?? null,
     }));
 
     res.status(200).json(formatted);
-  } catch (err) {
+  } catch (err: any) {
     res.status(200).json([
-      { id: 'pms1', name: 'pms1 (online)', status: 'online' },
-      { id: 'pms2', name: 'pms2 (online)', status: 'online' },
-      { id: 'pms3', name: 'pms3 (online)', status: 'online' },
+      { id: 'pms1', name: 'pms1 (online)', status: 'online', telemetryLive: false, telemetryError: err?.message },
+      { id: 'pms2', name: 'pms2 (online)', status: 'online', telemetryLive: false, telemetryError: err?.message },
+      { id: 'pms3', name: 'pms3 (online)', status: 'online', telemetryLive: false, telemetryError: err?.message },
     ]);
   }
+};
+
+export const getProxmoxStatus = async (_req: Request, res: Response): Promise<void> => {
+  const diagnostic = await challengeHostService.getDiagnostic();
+  res.status(diagnostic?.connected ? 200 : 502).json(diagnostic);
 };
 
 export const getProxmoxTemplates = async (_req: Request, res: Response): Promise<void> => {

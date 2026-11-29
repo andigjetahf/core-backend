@@ -19,6 +19,8 @@ export interface NodeEvaluation {
   activeGuests: number;
   preAssignedUsers: number;
   reason: string;
+  telemetryLive: boolean;
+  telemetryError?: string | null;
 }
 
 export interface UserPlacementDecision {
@@ -81,8 +83,16 @@ export class NodePlacementService {
    * Scores pms1, pms2, pms3 in real time using Proxmox telemetry + DB active instances + DB user pre-assignments.
    */
   async getClusterEvaluation(requiredRamMB = 1024, requiredDiskGB = 8): Promise<NodeEvaluation[]> {
+    let telemetryLive = true;
+    let telemetryError: string | null = null;
+
     const [liveMetrics, activeInstances, assignedUsers] = await Promise.all([
-      challengeHostService.getNodeMetrics().catch(() => FALLBACK_METRICS),
+      challengeHostService.getNodeMetrics().catch((err: any) => {
+        telemetryLive = false;
+        telemetryError = err?.message || 'ChallengeHoste / Proxmox API unreachable';
+        console.warn(`[NodePlacementService] Live telemetry unavailable: ${telemetryError}`);
+        return FALLBACK_METRICS;
+      }),
       prisma.instance.findMany({
         where: {
           status: { in: [InstanceStatus.PROVISIONING, InstanceStatus.RUNNING] },
@@ -95,6 +105,11 @@ export class NodePlacementService {
         select: { assignedNode: true },
       }),
     ]);
+
+    if (liveMetrics.length === 0) {
+      telemetryLive = false;
+      telemetryError = telemetryError || 'ChallengeHoste returned 0 Proxmox nodes';
+    }
 
     const ctfCountMap = new Map<string, number>();
     for (const row of activeInstances) {
@@ -146,6 +161,8 @@ export class NodePlacementService {
           activeGuests: m.activeGuests,
           preAssignedUsers,
           reason: `Nyja ${nodeName} është OFFLINE`,
+          telemetryLive,
+          telemetryError,
         });
         continue;
       }
@@ -197,6 +214,8 @@ export class NodePlacementService {
         reason: ramSufficient
           ? `${nodeName}: CPU ${m.cpuPercent}%, RAM i lirë ${freeRamGB} GB, ${activeCtfInstances} lab aktive`
           : `${nodeName}: RAM i pamjaftueshëm (${freeRamGB} GB i lirë < ${requiredRamMB} MB kërkuar)`,
+        telemetryLive,
+        telemetryError,
       });
     }
 

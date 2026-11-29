@@ -22,6 +22,7 @@ interface SpawnResult {
   containerName: string;
   subdomain: string;
   hostUrl: string;
+  hostPort: number;
 }
 
 interface ContainerStats {
@@ -32,9 +33,11 @@ interface ContainerStats {
 
 class DockerService {
   private docker: Docker;
+  private remoteHostIp: string;
 
   constructor() {
     const { host, port, protocol } = parseDockerHost(config.vm5DockerHost);
+    this.remoteHostIp = host;
     this.docker = new Docker({ host, port, protocol });
   }
 
@@ -49,6 +52,29 @@ class DockerService {
       .slice(0, 63);
   }
 
+  private async pickFreeRemotePort(start = 20000, end = 29999): Promise<number> {
+    const used = new Set<number>([80, 443, 2375, 5050, 8080]);
+    try {
+      const containers = await this.docker.listContainers({ all: true });
+      for (const c of containers) {
+        if (Array.isArray(c.Ports)) {
+          for (const p of c.Ports) {
+            if (typeof p.PublicPort === 'number') used.add(p.PublicPort);
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    for (let i = 0; i < 40; i++) {
+      const candidate = Math.floor(Math.random() * (end - start + 1)) + start;
+      if (!used.has(candidate)) return candidate;
+    }
+    let port = start;
+    while (used.has(port) && port < end) port++;
+    return port;
+  }
+
   async spawnInstance(
     userId: string,
     username: string,
@@ -56,11 +82,13 @@ class DockerService {
     challengeImage: string,
     internalPort: number,
   ): Promise<SpawnResult> {
-    const rawSubdomain = `${username}-${challengeId.slice(0, 8)}`;
+    const randomSuffix = Math.random().toString(36).substring(2, 6);
+    const rawSubdomain = `${username}-${challengeId.slice(0, 8)}-${randomSuffix}`;
     const subdomain = this.sanitizeSubdomain(rawSubdomain);
     const containerName = `ctf-${subdomain}`;
     const { ctfDomain, vm5TraefikNetwork } = config;
-    const hostUrl = `http://${subdomain}.${ctfDomain}`;
+    const hostPort = await this.pickFreeRemotePort(20000, 29999);
+    const hostUrl = `http://${this.remoteHostIp}:${hostPort}`;
 
     const labels: Record<string, string> = {
       'traefik.enable': 'true',
@@ -74,10 +102,16 @@ class DockerService {
       Image: challengeImage,
       name: containerName,
       Labels: labels,
+      ExposedPorts: {
+        [`${internalPort}/tcp`]: {},
+      },
       HostConfig: {
         RestartPolicy: { Name: 'unless-stopped' },
         Memory: 512 * 1024 * 1024, // 512 MB
         CpuQuota: 50000, // 50% of one core (period default is 100000)
+        PortBindings: {
+          [`${internalPort}/tcp`]: [{ HostIp: '0.0.0.0', HostPort: String(hostPort) }],
+        },
         NetworkMode: vm5TraefikNetwork,
       },
       NetworkingConfig: {
@@ -92,7 +126,7 @@ class DockerService {
     const info = await container.inspect();
     const containerId = info.Id;
 
-    return { containerId, containerName, subdomain, hostUrl };
+    return { containerId, containerName, subdomain, hostUrl, hostPort };
   }
 
   async destroyInstance(containerId: string): Promise<void> {
