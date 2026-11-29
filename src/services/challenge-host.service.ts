@@ -1,4 +1,3 @@
-import axios from 'axios';
 import { config } from '../config';
 import { dockerService } from './docker.service';
 
@@ -30,6 +29,46 @@ export interface ProxmoxNodeTelemetry {
   uptime: number;
 }
 
+// ---------------------------------------------------------------------------
+// Minimal fetch helper (Node 20 has global fetch, no axios needed)
+// ---------------------------------------------------------------------------
+async function fetchJson<T>(
+  url: string,
+  options: RequestInit & { timeoutMs?: number } = {}
+): Promise<T> {
+  const { timeoutMs = 30000, ...rest } = options;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...rest, signal: controller.signal });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw Object.assign(new Error(`HTTP ${res.status}: ${body}`), {
+        response: { status: res.status, data: body },
+      });
+    }
+    return res.json() as Promise<T>;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Error shape helpers (mirrors axios error codes)
+// ---------------------------------------------------------------------------
+function isNetworkError(err: any): boolean {
+  const msg: string = (err?.message ?? '').toLowerCase();
+  return (
+    err?.name === 'AbortError' ||
+    msg.includes('fetch failed') ||
+    msg.includes('econnrefused') ||
+    msg.includes('enotfound') ||
+    msg.includes('etimedout') ||
+    (typeof err?.response?.status === 'number' && err.response.status >= 500)
+  );
+}
+
+// ---------------------------------------------------------------------------
 export class ChallengeHostService {
   private baseUrl: string;
 
@@ -42,35 +81,37 @@ export class ChallengeHostService {
   }
 
   async getNodeMetrics(): Promise<ProxmoxNodeTelemetry[]> {
-    const response = await axios.get<ProxmoxNodeTelemetry[]>(`${this.baseUrl}/api/nodes/metrics`, {
-      timeout: 8000,
-    });
-    return Array.isArray(response.data) ? response.data : [];
+    const data = await fetchJson<ProxmoxNodeTelemetry[]>(
+      `${this.baseUrl}/api/nodes/metrics`,
+      { timeoutMs: 8000 }
+    );
+    return Array.isArray(data) ? data : [];
   }
 
   async getNodes(): Promise<any[]> {
-    const response = await axios.get<any[]>(`${this.baseUrl}/api/nodes`, {
-      timeout: 8000,
+    const data = await fetchJson<any[]>(`${this.baseUrl}/api/nodes`, {
+      timeoutMs: 8000,
     });
-    return Array.isArray(response.data) ? response.data : [];
+    return Array.isArray(data) ? data : [];
   }
 
   async getTemplates(): Promise<any[]> {
-    const response = await axios.get<any[]>(`${this.baseUrl}/api/templates`, {
-      timeout: 10000,
+    const data = await fetchJson<any[]>(`${this.baseUrl}/api/templates`, {
+      timeoutMs: 10000,
     });
-    return Array.isArray(response.data) ? response.data : [];
+    return Array.isArray(data) ? data : [];
   }
 
   async getStorages(): Promise<any[]> {
-    const response = await axios.get<any[]>(`${this.baseUrl}/api/storages`, {
-      timeout: 8000,
+    const data = await fetchJson<any[]>(`${this.baseUrl}/api/storages`, {
+      timeoutMs: 8000,
     });
-    return Array.isArray(response.data) ? response.data : [];
+    return Array.isArray(data) ? data : [];
   }
 
   /**
-   * Delegates provisioning of Proxmox CT/VM or Docker container to ChallengeHoste (Container 119, 192.168.200.15:5050)
+   * Delegates provisioning of Proxmox CT/VM or Docker container to ChallengeHoste
+   * (Container 119, 192.168.200.15:5050)
    */
   async provision(
     userId: string,
@@ -96,32 +137,29 @@ export class ChallengeHostService {
       console.log(
         `[ChallengeHostService] Forwarding provision request to ChallengeHoste (${this.baseUrl}) -> TargetNode: ${challenge.proxmoxNode}, Runtime: ${challenge.runtimeType}...`
       );
-      const response = await axios.post<ProvisionResponse>(
+
+      const data = await fetchJson<ProvisionResponse>(
         `${this.baseUrl}/api/provision`,
         {
-          userId,
-          username,
-          challenge,
-        },
-        { timeout: 115000 }
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId, username, challenge }),
+          timeoutMs: 115000,
+        }
       );
 
-      return response.data;
+      return data;
     } catch (err: any) {
       console.warn(
         `[ChallengeHostService] ChallengeHoste API call failed (${err?.message}). Attempting Docker fallback if applicable...`
       );
 
-      const isNetworkOrServerError =
-        err?.code === 'ECONNREFUSED' ||
-        err?.code === 'ETIMEDOUT' ||
-        err?.code === 'ENOTFOUND' ||
-        (err?.response?.status != null && err.response.status >= 500);
-
       const isDockerFallback =
         challenge.runtimeType === 'DOCKER' ||
         !challenge.runtimeType ||
-        (isNetworkOrServerError && Boolean(challenge.dockerImage) && challenge.runtimeType === 'DOCKER');
+        (isNetworkError(err) &&
+          Boolean(challenge.dockerImage) &&
+          challenge.runtimeType === 'DOCKER');
 
       if (isDockerFallback && challenge.dockerImage) {
         console.warn('[ChallengeHostService] Falling back to direct Docker provisioning...');
@@ -147,14 +185,17 @@ export class ChallengeHostService {
         };
       }
 
-      throw new Error(
-        `ChallengeHoste provisioning error: ${err?.response?.data?.details || err?.response?.data?.error || err?.message}`
-      );
+      const detail =
+        err?.response?.data?.details ||
+        err?.response?.data?.error ||
+        err?.message;
+      throw new Error(`ChallengeHoste provisioning error: ${detail}`);
     }
   }
 
   /**
-   * Delegates deprovisioning of an instance to ChallengeHoste (stops & purges VM/CT from disk or Docker container)
+   * Delegates deprovisioning of an instance to ChallengeHoste
+   * (stops & purges VM/CT from disk, or removes Docker container)
    */
   async deprovision(params: {
     vmid?: number | null;
@@ -164,14 +205,22 @@ export class ChallengeHostService {
     containerName?: string | null;
   }): Promise<void> {
     try {
-      await axios.post(`${this.baseUrl}/api/deprovision`, params, { timeout: 45000 });
+      await fetchJson<any>(`${this.baseUrl}/api/deprovision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+        timeoutMs: 45000,
+      });
     } catch (err: any) {
-      console.warn(`[ChallengeHostService] Deprovision call to ChallengeHoste failed: ${err?.message}`);
+      console.warn(
+        `[ChallengeHostService] Deprovision call to ChallengeHoste failed: ${err?.message}`
+      );
+      // Fallback: direct Docker destroy only if no Proxmox VMID (pure Docker instance)
       if (params.containerId && !params.vmid) {
         try {
           await dockerService.destroyInstance(params.containerId);
         } catch {
-          // ignore
+          // ignore secondary failure
         }
       }
     }
