@@ -3,6 +3,7 @@ import cors from 'cors';
 import { config } from './config';
 import { prisma } from './lib/prisma';
 import { startCleanupWorker } from './services/cleanup.worker';
+import { provisionTracker } from './services/provision-tracker.service';
 import userRoutes from './routes/user.routes';
 import instanceRoutes from './routes/instance.routes';
 import adminRoutes from './routes/admin.routes';
@@ -77,8 +78,9 @@ async function main(): Promise<void> {
   // Seed DB
   await seedDatabase();
 
-  // Start cleanup worker
+  // Start cleanup worker & resume tracking any in-progress Proxmox provisions
   startCleanupWorker();
+  await provisionTracker.resumePendingInstances();
 
   // Start server
   const server = app.listen(config.port, () => {

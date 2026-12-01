@@ -2,6 +2,7 @@ import cron from 'node-cron';
 import { InstanceStatus } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { challengeHostService } from './challenge-host.service';
+import { provisionTracker } from './provision-tracker.service';
 
 async function runCleanup(): Promise<void> {
   const now = new Date();
@@ -33,6 +34,7 @@ async function runCleanup(): Promise<void> {
   const results = await Promise.allSettled(
     expiredInstances.map(async (instance) => {
       try {
+        provisionTracker.stopTracking(instance.id);
         await challengeHostService.deprovision({
           vmid: instance.vmid,
           proxmoxNode: instance.proxmoxNode,

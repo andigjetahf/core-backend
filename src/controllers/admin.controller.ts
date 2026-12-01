@@ -4,6 +4,7 @@ import { prisma } from '../lib/prisma';
 import { dockerService } from '../services/docker.service';
 import { challengeHostService } from '../services/challenge-host.service';
 import { nodePlacementService } from '../services/node-placement.service';
+import { provisionTracker } from '../services/provision-tracker.service';
 
 interface UserBasic {
   id: string;
@@ -61,12 +62,26 @@ export const listAllInstances = async (_req: Request, res: Response): Promise<vo
       orderBy: { createdAt: 'desc' },
       include: {
         user: { select: { id: true, username: true, displayName: true, email: true } },
-        challenge: { select: { id: true, slug: true, name: true, category: true, runtimeType: true } },
+        challenge: {
+          select: {
+            id: true,
+            slug: true,
+            name: true,
+            category: true,
+            runtimeType: true,
+            connectionType: true,
+            internalPort: true,
+          },
+        },
       },
     });
 
     const enriched = await Promise.all(
-      instances.map(async (instance: any) => {
+      instances.map(async (rawInstance: any) => {
+        const instance =
+          rawInstance.status === InstanceStatus.PROVISIONING
+            ? await provisionTracker.reconcileInstance(rawInstance).catch(() => rawInstance)
+            : rawInstance;
         let stats = null;
         if (
           instance.status === InstanceStatus.RUNNING &&
@@ -86,6 +101,30 @@ export const listAllInstances = async (_req: Request, res: Response): Promise<vo
   }
 };
 
+async function deprovisionTrackedInstance(inst: {
+  id: string;
+  vmid?: number | null;
+  proxmoxNode?: string | null;
+  containerId?: string | null;
+  containerName?: string | null;
+  hostUrl?: string | null;
+}, runtimeType?: string): Promise<void> {
+  provisionTracker.stopTracking(inst.id);
+  if (inst.hostUrl?.startsWith('provisioning://')) {
+    const jobId = inst.hostUrl.slice('provisioning://'.length);
+    await challengeHostService.cancelProvisionJob(jobId);
+  }
+  if (inst.containerId || inst.vmid) {
+    await challengeHostService.deprovision({
+      vmid: inst.vmid,
+      proxmoxNode: inst.proxmoxNode,
+      runtimeType,
+      containerId: inst.containerId,
+      containerName: inst.containerName,
+    });
+  }
+}
+
 export const killInstance = async (req: Request, res: Response): Promise<void> => {
   const { id } = req.params;
 
@@ -100,18 +139,10 @@ export const killInstance = async (req: Request, res: Response): Promise<void> =
       return;
     }
 
-    if (instance.containerId || instance.vmid) {
-      try {
-        await challengeHostService.deprovision({
-          vmid: instance.vmid,
-          proxmoxNode: instance.proxmoxNode,
-          runtimeType: instance.challenge?.runtimeType,
-          containerId: instance.containerId,
-          containerName: instance.containerName,
-        });
-      } catch (deprovErr) {
-        console.warn(`[AdminController] Deprovision warning:`, deprovErr);
-      }
+    try {
+      await deprovisionTrackedInstance(instance, instance.challenge?.runtimeType);
+    } catch (deprovErr) {
+      console.warn(`[AdminController] Deprovision warning:`, deprovErr);
     }
 
     await prisma.instance.delete({
@@ -374,18 +405,10 @@ export const deleteUser = async (req: Request, res: Response): Promise<void> => 
     }
 
     for (const inst of user.instances) {
-      if (inst.containerId || inst.vmid) {
-        try {
-          await challengeHostService.deprovision({
-            vmid: inst.vmid,
-            proxmoxNode: inst.proxmoxNode,
-            runtimeType: inst.challenge?.runtimeType,
-            containerId: inst.containerId,
-            containerName: inst.containerName,
-          });
-        } catch (dockerErr) {
-          console.warn(`[AdminController] Deprovision warning for user ${id}:`, dockerErr);
-        }
+      try {
+        await deprovisionTrackedInstance(inst, inst.challenge?.runtimeType);
+      } catch (dockerErr) {
+        console.warn(`[AdminController] Deprovision warning for user ${id}:`, dockerErr);
       }
     }
 
@@ -599,18 +622,10 @@ export const deleteChallenge = async (req: Request, res: Response): Promise<void
     }
 
     for (const inst of challenge.instances) {
-      if (inst.containerId || inst.vmid) {
-        try {
-          await challengeHostService.deprovision({
-            vmid: inst.vmid,
-            proxmoxNode: inst.proxmoxNode,
-            runtimeType: challenge.runtimeType,
-            containerId: inst.containerId,
-            containerName: inst.containerName,
-          });
-        } catch (dockerErr) {
-          console.warn(`[AdminController] Deprovision warning for challenge ${id}:`, dockerErr);
-        }
+      try {
+        await deprovisionTrackedInstance(inst, challenge.runtimeType);
+      } catch (dockerErr) {
+        console.warn(`[AdminController] Deprovision warning for challenge ${id}:`, dockerErr);
       }
     }
 

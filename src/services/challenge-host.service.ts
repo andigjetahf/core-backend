@@ -12,6 +12,50 @@ export interface ProvisionResponse {
   subdomain: string;
   internalPort: number;
   runtimeType: string;
+  haEnabled?: boolean;
+  haError?: string | null;
+}
+
+export interface AsyncProvisionInitResponse {
+  accepted: boolean;
+  jobId: string;
+  status: 'PROVISIONING';
+  stage: string;
+  runtimeType: string;
+  vmid: number;
+  proxmoxNode: string;
+  containerId: string;
+  containerName: string;
+  subdomain: string;
+  internalPort: number;
+}
+
+export interface ProvisionJobStatus {
+  jobId: string;
+  status: 'PROVISIONING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  stage: string;
+  runtimeType: string;
+  vmid: number;
+  proxmoxNode: string;
+  containerId: string;
+  containerName: string;
+  subdomain: string;
+  internalPort: number;
+  error?: string;
+  result?: ProvisionResponse;
+}
+
+export interface GuestRuntimeState {
+  exists: boolean;
+  vmid: number;
+  node?: string;
+  type?: 'lxc' | 'qemu';
+  status?: string;
+  locked?: boolean;
+  lock?: string;
+  ipAddress?: string;
+  haManaged?: boolean;
+  haState?: string;
 }
 
 export interface ProxmoxNodeTelemetry {
@@ -27,6 +71,23 @@ export interface ProxmoxNodeTelemetry {
   freeDiskGB: number;
   activeGuests: number;
   uptime: number;
+}
+
+export interface ChallengeProvisionSpec {
+  id: string;
+  slug: string;
+  name: string;
+  runtimeType: string;
+  proxmoxNode: string;
+  templateNode?: string | null;
+  templateId: number;
+  cpuCores: number;
+  ramMB: number;
+  diskGB: number;
+  storagePool: string;
+  connectionType: string;
+  dockerImage: string;
+  internalPort: number;
 }
 
 async function fetchJson<T>(
@@ -120,33 +181,92 @@ export class ChallengeHostService {
   }
 
   /**
-   * Delegates provisioning of Proxmox CT/VM or Docker container to ChallengeHoste
-   * (Container 119, 192.168.200.15:5050).
-   * NEVER falls back to Docker when runtimeType is PROXMOX_CT or PROXMOX_VM.
+   * Starts Proxmox provisioning asynchronously on ChallengeHoste (~1-3s response).
+   * Safe for slow/low-performance Proxmox servers taking 25+ minutes to clone.
+   */
+  async startProvisionAsync(
+    userId: string,
+    username: string,
+    challenge: ChallengeProvisionSpec
+  ): Promise<AsyncProvisionInitResponse> {
+    try {
+      console.log(
+        `[ChallengeHostService] Starting async Proxmox provision (${this.baseUrl}) -> Node: ${challenge.proxmoxNode}, Runtime: ${challenge.runtimeType}...`
+      );
+      return await fetchJson<AsyncProvisionInitResponse>(`${this.baseUrl}/api/provision/async`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId, username, challenge }),
+        timeoutMs: 30000,
+      });
+    } catch (err: any) {
+      const detail =
+        (typeof err?.response?.data === 'object' &&
+          (err.response.data.details || err.response.data.error)) ||
+        err?.message;
+      throw new Error(`ChallengeHoste provisioning error: ${detail}`);
+    }
+  }
+
+  async getProvisionJobStatus(jobId: string): Promise<ProvisionJobStatus | null> {
+    try {
+      return await fetchJson<ProvisionJobStatus>(`${this.baseUrl}/api/provision/jobs/${encodeURIComponent(jobId)}`, {
+        timeoutMs: 10000,
+      });
+    } catch (err: any) {
+      if (err?.response?.status === 404) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  async cancelProvisionJob(jobId: string): Promise<void> {
+    await fetchJson<any>(`${this.baseUrl}/api/provision/cancel/${encodeURIComponent(jobId)}`, {
+      method: 'POST',
+      timeoutMs: 10000,
+    }).catch(() => null);
+  }
+
+  async getGuestStatus(vmid: number): Promise<GuestRuntimeState | null> {
+    try {
+      return await fetchJson<GuestRuntimeState>(`${this.baseUrl}/api/guests/${vmid}/status`, {
+        timeoutMs: 12000,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async ensureGuestStartedAndHa(vmid: number): Promise<{
+    success: boolean;
+    vmid: number;
+    node: string;
+    type: 'lxc' | 'qemu';
+    ipAddress?: string | null;
+    haEnabled: boolean;
+  } | null> {
+    try {
+      return await fetchJson<any>(`${this.baseUrl}/api/guests/${vmid}/ensure-start-ha`, {
+        method: 'POST',
+        timeoutMs: 90000,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Synchronous provisioning (used for fast DOCKER runtime).
    */
   async provision(
     userId: string,
     username: string,
-    challenge: {
-      id: string;
-      slug: string;
-      name: string;
-      runtimeType: string;
-      proxmoxNode: string;
-      templateNode?: string | null;
-      templateId: number;
-      cpuCores: number;
-      ramMB: number;
-      diskGB: number;
-      storagePool: string;
-      connectionType: string;
-      dockerImage: string;
-      internalPort: number;
-    }
+    challenge: ChallengeProvisionSpec
   ): Promise<ProvisionResponse> {
     try {
       console.log(
-        `[ChallengeHostService] Forwarding provision request to ChallengeHoste (${this.baseUrl}) -> TargetNode: ${challenge.proxmoxNode}, Runtime: ${challenge.runtimeType}...`
+        `[ChallengeHostService] Forwarding sync provision request to ChallengeHoste (${this.baseUrl}) -> Runtime: ${challenge.runtimeType}...`
       );
 
       return await fetchJson<ProvisionResponse>(`${this.baseUrl}/api/provision`, {
@@ -191,10 +311,6 @@ export class ChallengeHostService {
     }
   }
 
-  /**
-   * Delegates deprovisioning of an instance to ChallengeHoste
-   * (stops & purges VM/CT from disk, or removes Docker container)
-   */
   async deprovision(params: {
     vmid?: number | null;
     proxmoxNode?: string | null;
@@ -207,7 +323,7 @@ export class ChallengeHostService {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
-        timeoutMs: 45000,
+        timeoutMs: 90000,
       });
     } catch (err: any) {
       console.warn(

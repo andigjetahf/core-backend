@@ -4,9 +4,27 @@ import { prisma } from '../lib/prisma';
 import { dockerService } from '../services/docker.service';
 import { challengeHostService } from '../services/challenge-host.service';
 import { nodePlacementService } from '../services/node-placement.service';
+import { provisionTracker } from '../services/provision-tracker.service';
 import { config } from '../config';
 
 const ACTIVE_STATUSES: InstanceStatus[] = [InstanceStatus.PROVISIONING, InstanceStatus.RUNNING];
+
+const CHALLENGE_SELECT = {
+  id: true,
+  slug: true,
+  name: true,
+  category: true,
+  difficulty: true,
+  points: true,
+  runtimeType: true,
+  proxmoxNode: true,
+  cpuCores: true,
+  ramMB: true,
+  diskGB: true,
+  storagePool: true,
+  connectionType: true,
+  internalPort: true,
+};
 
 export const getPlacementRecommendation = async (req: Request, res: Response): Promise<void> => {
   if (!req.user) {
@@ -30,36 +48,43 @@ export const getMyInstance = async (req: Request, res: Response): Promise<void> 
   }
 
   try {
-    const instance = await prisma.instance.findFirst({
+    let instance: any = await prisma.instance.findFirst({
       where: {
         userId: req.user.id,
         status: { in: ACTIVE_STATUSES },
       },
       include: {
-        challenge: {
-          select: {
-            id: true,
-            slug: true,
-            name: true,
-            category: true,
-            difficulty: true,
-            points: true,
-            runtimeType: true,
-            proxmoxNode: true,
-            cpuCores: true,
-            ramMB: true,
-            diskGB: true,
-            storagePool: true,
-            connectionType: true,
-            internalPort: true,
-          },
-        },
+        challenge: { select: CHALLENGE_SELECT },
       },
     });
 
     if (!instance) {
-      res.status(200).json({ instance: null });
+      // Check if an async provisioning job just failed within the last 2 minutes so UI displays the error
+      const recentFailed = await prisma.instance.findFirst({
+        where: {
+          userId: req.user.id,
+          status: InstanceStatus.FAILED,
+          stoppedAt: { gte: new Date(Date.now() - 2 * 60 * 1000) },
+        },
+        orderBy: { stoppedAt: 'desc' },
+        select: { id: true, connectionUrl: true, stoppedAt: true },
+      });
+      res.status(200).json({
+        instance: null,
+        lastError: recentFailed?.connectionUrl || null,
+      });
       return;
+    }
+
+    if (instance.status === InstanceStatus.PROVISIONING) {
+      instance = await provisionTracker.reconcileInstance(instance).catch(() => instance);
+      if (!instance || instance.status === InstanceStatus.FAILED) {
+        res.status(200).json({
+          instance: null,
+          lastError: instance?.connectionUrl || 'Provisioning failed on Proxmox',
+        });
+        return;
+      }
     }
 
     let stats = null;
@@ -116,13 +141,13 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
       return;
     }
 
-    // Core-Backend pre-determines / resolves the optimal Proxmox node (pms1, pms2, pms3) for this user & challenge
-    // Wrapped in try-catch so a DB schema mismatch (missing columns) or ChallengeHoste connectivity issue
-    // never hard-crashes the whole /start endpoint before we even attempt provisioning.
+    const runtimeType = challenge.runtimeType || 'PROXMOX_CT';
+
+    // Determine optimal Proxmox node per user & challenge
     let placement: { recommendedNode: string; source: string; reason: string; nodes: any[] };
     try {
       placement = await nodePlacementService.resolveTargetNodeForChallenge(req.user.id, {
-        runtimeType: challenge.runtimeType || 'PROXMOX_CT',
+        runtimeType,
         proxmoxNode: challenge.proxmoxNode || 'AUTO',
         ramMB: challenge.ramMB || 1024,
         diskGB: challenge.diskGB || 8,
@@ -131,13 +156,10 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
       console.warn(
         `[InstanceController] Node placement service failed (${placementErr?.message}) — using challenge default node.`
       );
-      // Graceful fallback: use whatever the challenge has configured
       const fallbackNode =
-        challenge.proxmoxNode && challenge.proxmoxNode !== 'AUTO'
-          ? challenge.proxmoxNode
-          : 'pms1';
+        challenge.proxmoxNode && challenge.proxmoxNode !== 'AUTO' ? challenge.proxmoxNode : 'pms1';
       placement = {
-        recommendedNode: challenge.runtimeType === 'DOCKER' ? 'docker' : fallbackNode,
+        recommendedNode: runtimeType === 'DOCKER' ? 'docker' : fallbackNode,
         source: 'FAILOVER',
         reason: `Placement service unavailable — using configured node: ${fallbackNode}`,
         nodes: [],
@@ -148,11 +170,11 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
       `[InstanceController] Node placement for user ${req.user.username} -> ${placement.recommendedNode} (${placement.source}: ${placement.reason})`
     );
 
-    const spawnResult = await challengeHostService.provision(req.user.id, req.user.username, {
+    const spec = {
       id: challenge.id,
       slug: challenge.slug,
       name: challenge.name,
-      runtimeType: challenge.runtimeType || 'PROXMOX_CT',
+      runtimeType,
       proxmoxNode: placement.recommendedNode,
       templateNode: challenge.templateNode,
       templateId: challenge.templateId || 101,
@@ -163,103 +185,76 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
       connectionType: challenge.connectionType || 'HTTP',
       dockerImage: challenge.dockerImage,
       internalPort: challenge.internalPort,
-    });
+    };
 
+    // =========================================================================
+    // PATH A: ASYNC PROXMOX PROVISIONING (Never times out even on 25+ min clone)
+    // =========================================================================
+    if (runtimeType === 'PROXMOX_CT' || runtimeType === 'PROXMOX_VM') {
+      const init = await challengeHostService.startProvisionAsync(
+        req.user.id,
+        req.user.username,
+        spec
+      );
+
+      // Generous 90-minute provisional TTL while cloning; resets to full lab TTL once RUNNING
+      const provisionalExpiresAt = new Date(Date.now() + 90 * 60 * 1000);
+
+      const instance = await prisma.instance.create({
+        data: {
+          userId: req.user.id,
+          challengeId: challenge.id,
+          vmid: init.vmid,
+          proxmoxNode: init.proxmoxNode,
+          connectionUrl: init.stage,
+          containerId: init.containerId,
+          containerName: init.containerName,
+          subdomain: init.subdomain,
+          hostUrl: `provisioning://${init.jobId}`,
+          remoteNodeIp: `${init.proxmoxNode}.ctf.local`,
+          internalPort: init.internalPort || challenge.internalPort,
+          status: InstanceStatus.PROVISIONING,
+          expiresAt: provisionalExpiresAt,
+        },
+        include: {
+          challenge: { select: CHALLENGE_SELECT },
+        },
+      });
+
+      provisionTracker.startTracking(instance.id, init.jobId);
+      res.status(202).json({ instance, placement });
+      return;
+    }
+
+    // =========================================================================
+    // PATH B: FAST SYNCHRONOUS DOCKER PROVISIONING
+    // =========================================================================
+    const spawnResult = await challengeHostService.provision(req.user.id, req.user.username, spec);
     const expiresAt = new Date(Date.now() + config.instanceTtlMinutes * 60 * 1000);
     const resolvedContainerId = spawnResult.containerId || null;
+    const remoteIp = spawnResult.ipAddress || '192.168.200.15';
 
-    // Build the full data payload (requires DB migration with Proxmox columns)
-    const remoteIp =
-      spawnResult.ipAddress ||
-      (spawnResult.proxmoxNode ? `${spawnResult.proxmoxNode}.ctf.local` : '192.168.200.15');
-
-    // Try the full Prisma write (needs new columns); if DB is not migrated yet fall back to base columns only
-    let instance: any;
-    try {
-      instance = await prisma.instance.create({
-        data: {
-          userId: req.user.id,
-          challengeId: challenge.id,
-          vmid: spawnResult.vmid ?? undefined,
-          proxmoxNode: spawnResult.proxmoxNode ?? undefined,
-          ipAddress: spawnResult.ipAddress ?? undefined,
-          connectionUrl: spawnResult.connectionUrl ?? spawnResult.hostUrl,
-          containerId: resolvedContainerId ?? undefined,
-          containerName: spawnResult.containerName,
-          subdomain: spawnResult.subdomain,
-          hostUrl: spawnResult.hostUrl,
-          remoteNodeIp: remoteIp,
-          internalPort: spawnResult.internalPort || challenge.internalPort,
-          status: InstanceStatus.RUNNING,
-          expiresAt,
-        },
-        include: {
-          challenge: {
-            select: {
-              id: true,
-              slug: true,
-              name: true,
-              category: true,
-              difficulty: true,
-              points: true,
-              runtimeType: true,
-              proxmoxNode: true,
-              cpuCores: true,
-              ramMB: true,
-              diskGB: true,
-              storagePool: true,
-              connectionType: true,
-              internalPort: true,
-            },
-          },
-        },
-      });
-    } catch (dbErr: any) {
-      // If DB column is missing (not yet migrated), try without Proxmox-specific columns
-      const isColumnMissing =
-        dbErr?.message?.includes('column') ||
-        dbErr?.code === 'P2022' ||
-        dbErr?.code === 'P2009';
-      if (!isColumnMissing) throw dbErr;
-
-      console.warn(
-        `[InstanceController] DB missing Proxmox columns (run prisma db push). Writing with base columns only. Error: ${dbErr?.message}`
-      );
-      instance = await prisma.instance.create({
-        data: {
-          userId: req.user.id,
-          challengeId: challenge.id,
-          containerId: resolvedContainerId ?? undefined,
-          containerName: spawnResult.containerName,
-          subdomain: spawnResult.subdomain,
-          hostUrl: spawnResult.hostUrl,
-          remoteNodeIp: remoteIp,
-          internalPort: spawnResult.internalPort || challenge.internalPort,
-          status: InstanceStatus.RUNNING,
-          expiresAt,
-        },
-        include: {
-          challenge: {
-            select: {
-              id: true,
-              slug: true,
-              name: true,
-              category: true,
-              difficulty: true,
-              points: true,
-              runtimeType: true,
-              proxmoxNode: true,
-              cpuCores: true,
-              ramMB: true,
-              diskGB: true,
-              storagePool: true,
-              connectionType: true,
-              internalPort: true,
-            },
-          },
-        },
-      });
-    }
+    const instance = await prisma.instance.create({
+      data: {
+        userId: req.user.id,
+        challengeId: challenge.id,
+        vmid: spawnResult.vmid ?? undefined,
+        proxmoxNode: spawnResult.proxmoxNode ?? undefined,
+        ipAddress: spawnResult.ipAddress ?? undefined,
+        connectionUrl: spawnResult.connectionUrl ?? spawnResult.hostUrl,
+        containerId: resolvedContainerId ?? undefined,
+        containerName: spawnResult.containerName,
+        subdomain: spawnResult.subdomain,
+        hostUrl: spawnResult.hostUrl,
+        remoteNodeIp: remoteIp,
+        internalPort: spawnResult.internalPort || challenge.internalPort,
+        status: InstanceStatus.RUNNING,
+        expiresAt,
+      },
+      include: {
+        challenge: { select: CHALLENGE_SELECT },
+      },
+    });
 
     res.status(201).json({ instance, placement });
   } catch (err: any) {
@@ -290,7 +285,12 @@ export const stopMyInstance = async (req: Request, res: Response): Promise<void>
       return;
     }
 
-    // Transition status to STOPPING while ChallengeHoste stops & purges Proxmox/Docker resources
+    provisionTracker.stopTracking(instance.id);
+    if (instance.hostUrl.startsWith('provisioning://')) {
+      const jobId = instance.hostUrl.slice('provisioning://'.length);
+      await challengeHostService.cancelProvisionJob(jobId);
+    }
+
     await prisma.instance.update({
       where: { id: instance.id },
       data: { status: InstanceStatus.STOPPING },
@@ -305,7 +305,6 @@ export const stopMyInstance = async (req: Request, res: Response): Promise<void>
         containerName: instance.containerName,
       });
     } finally {
-      // Remove record so user can immediately relaunch cleanly without hitting unique constraints
       await prisma.instance
         .delete({
           where: { id: instance.id },
