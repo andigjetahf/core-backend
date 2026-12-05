@@ -88,6 +88,7 @@ export interface ChallengeProvisionSpec {
   connectionType: string;
   dockerImage: string;
   internalPort: number;
+  envVars?: Record<string, string>;
 }
 
 async function fetchJson<T>(
@@ -196,7 +197,7 @@ export class ChallengeHostService {
       return await fetchJson<AsyncProvisionInitResponse>(`${this.baseUrl}/api/provision/async`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId, username, challenge }),
+        body: JSON.stringify({ userId, username, challenge, envVars: challenge.envVars }),
         timeoutMs: 30000,
       });
     } catch (err: any) {
@@ -272,7 +273,7 @@ export class ChallengeHostService {
       return await fetchJson<ProvisionResponse>(`${this.baseUrl}/api/provision`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId, username, challenge }),
+        body: JSON.stringify({ userId, username, challenge, envVars: challenge.envVars }),
         timeoutMs: 115000,
       });
     } catch (err: any) {
@@ -286,7 +287,8 @@ export class ChallengeHostService {
           username,
           challenge.id,
           challenge.dockerImage,
-          challenge.internalPort
+          challenge.internalPort,
+          challenge.envVars
         );
 
         return {
@@ -337,6 +339,45 @@ export class ChallengeHostService {
         }
       }
     }
+  }
+
+  async execInContainer(
+    containerId: string,
+    command: string,
+    timeoutMs = 10000
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    try {
+      return await fetchJson<{ exitCode: number; stdout: string; stderr: string }>(
+        `${this.baseUrl}/api/docker/${encodeURIComponent(containerId)}/exec`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command, timeoutMs }),
+          timeoutMs: timeoutMs + 5000,
+        }
+      );
+    } catch (err: any) {
+      if (err?.response?.status === 404 || !err?.response) {
+        return dockerService.execCommand(containerId, command, timeoutMs);
+      }
+      throw err;
+    }
+  }
+
+  async execInVm(
+    vmid: number,
+    command: string,
+    timeoutMs = 12000
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    return fetchJson<{ exitCode: number; stdout: string; stderr: string }>(
+      `${this.baseUrl}/api/guests/${vmid}/exec`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command, timeoutMs }),
+        timeoutMs: timeoutMs + 6000,
+      }
+    );
   }
 }
 

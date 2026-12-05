@@ -3,6 +3,7 @@ import { InstanceStatus } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { challengeHostService } from './challenge-host.service';
 import { provisionTracker } from './provision-tracker.service';
+import { runPassiveAutoChecksForActiveInstances } from './verification.service';
 
 async function runCleanup(): Promise<void> {
   const now = new Date();
@@ -14,7 +15,9 @@ async function runCleanup(): Promise<void> {
     },
     select: {
       id: true,
+      status: true,
       vmid: true,
+      lastVmid: true,
       proxmoxNode: true,
       containerId: true,
       containerName: true,
@@ -53,6 +56,9 @@ async function runCleanup(): Promise<void> {
           data: {
             status: InstanceStatus.EXPIRED,
             stoppedAt: now,
+            stopReason:
+              instance.status === InstanceStatus.PROVISIONING ? 'PROVISION_TIMEOUT' : 'TTL_EXPIRED',
+            lastVmid: instance.vmid ?? instance.lastVmid ?? null,
             vmid: null,
             containerId: null,
           },
@@ -64,7 +70,14 @@ async function runCleanup(): Promise<void> {
         await prisma.instance
           .update({
             where: { id: instance.id },
-            data: { status: InstanceStatus.FAILED, stoppedAt: now, vmid: null, containerId: null },
+            data: {
+              status: InstanceStatus.FAILED,
+              stoppedAt: now,
+              stopReason: 'CLEANUP_FAILED',
+              lastVmid: instance.vmid ?? instance.lastVmid ?? null,
+              vmid: null,
+              containerId: null,
+            },
           })
           .catch((updateErr) =>
             console.error(
@@ -89,5 +102,8 @@ export function startCleanupWorker(): void {
 
   cron.schedule('* * * * *', () => {
     runCleanup().catch((err) => console.error('[CleanupWorker] Scheduled cleanup run failed:', err));
+    runPassiveAutoChecksForActiveInstances().catch((err) =>
+      console.warn('[CleanupWorker] Passive auto-check warning:', err?.message)
+    );
   });
 }
