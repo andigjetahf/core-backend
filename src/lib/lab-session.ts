@@ -1,0 +1,257 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Request as ExpressRequest, Response as ExpressResponse } from 'express';
+import jwt from 'jsonwebtoken';
+import { config } from '../config';
+import { prisma } from './prisma';
+
+export const LAB_SESSION_COOKIE_NAME = 'ctf_lab_session';
+const LAB_SESSION_MAX_AGE_SECONDS = 8 * 60 * 60; // 8 hours (matches JWT_EXPIRY)
+
+interface LabJwtPayload {
+  id: string;
+  username: string;
+  email?: string;
+  displayName?: string;
+  role: 'USER' | 'ADMIN';
+}
+
+export type LabAccessResult =
+  | { ok: true; userId: string; username: string; role: 'USER' | 'ADMIN' }
+  | {
+      ok: false;
+      statusCode: 401 | 403;
+      reason: string;
+      title: string;
+      message: string;
+      userId?: string;
+      username?: string;
+    };
+
+export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) return cookies;
+
+  for (const part of cookieHeader.split(';')) {
+    const eqIndex = part.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = part.slice(0, eqIndex).trim();
+    const rawVal = part.slice(eqIndex + 1).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(rawVal);
+    } catch {
+      cookies[key] = rawVal;
+    }
+  }
+  return cookies;
+}
+
+export function stripLabSessionFromCookieHeader(cookieHeader: string | undefined): string | undefined {
+  if (!cookieHeader) return undefined;
+  const kept = cookieHeader
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => {
+      if (!part) return false;
+      const eqIndex = part.indexOf('=');
+      const name = (eqIndex >= 0 ? part.slice(0, eqIndex) : part).trim();
+      return name !== LAB_SESSION_COOKIE_NAME;
+    });
+  return kept.length > 0 ? kept.join('; ') : undefined;
+}
+
+function resolveCookieDomain(hostHeader: string | undefined): string | undefined {
+  if (!hostHeader) return undefined;
+  const host = hostHeader.split(':')[0].trim().toLowerCase();
+  if (!host || host === 'localhost' || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+    return undefined;
+  }
+
+  const proxyDomain = config.labProxy.domain;
+  if (!proxyDomain) return undefined;
+
+  if (config.labProxy.separator === '.') {
+    if (host === proxyDomain || host.endsWith(`.${proxyDomain}`)) {
+      return `.${proxyDomain}`;
+    }
+    return undefined;
+  }
+
+  const parts = proxyDomain.split('.').filter(Boolean);
+  const parentDomain = parts.length >= 3 ? parts.slice(1).join('.') : proxyDomain;
+  if (host === proxyDomain || host === parentDomain || host.endsWith(`.${parentDomain}`)) {
+    return `.${parentDomain}`;
+  }
+  return undefined;
+}
+
+function isHttpsRequest(req: IncomingMessage | ExpressRequest): boolean {
+  if ('secure' in req && Boolean((req as ExpressRequest).secure)) {
+    return true;
+  }
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  if (typeof forwardedProto === 'string') {
+    const first = forwardedProto.split(',')[0].trim().toLowerCase();
+    if (first === 'https') return true;
+  }
+  return config.labProxy.protocol === 'https' && Boolean(resolveCookieDomain(req.headers.host));
+}
+
+function appendSetCookie(res: ServerResponse | ExpressResponse, cookieValue: string): void {
+  const existing = res.getHeader('Set-Cookie');
+  if (!existing) {
+    res.setHeader('Set-Cookie', cookieValue);
+    return;
+  }
+  if (Array.isArray(existing)) {
+    res.setHeader('Set-Cookie', [...existing, cookieValue]);
+    return;
+  }
+  res.setHeader('Set-Cookie', [String(existing), cookieValue]);
+}
+
+export function extractBearerToken(req: IncomingMessage | ExpressRequest): string | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    return token || null;
+  }
+  return null;
+}
+
+export function setLabSessionCookie(
+  req: IncomingMessage | ExpressRequest,
+  res: ServerResponse | ExpressResponse,
+  token?: string | null
+): void {
+  const resolvedToken = token ?? extractBearerToken(req);
+  if (!resolvedToken) return;
+
+  const domain = resolveCookieDomain(req.headers.host);
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${LAB_SESSION_COOKIE_NAME}=${encodeURIComponent(resolvedToken)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${LAB_SESSION_MAX_AGE_SECONDS}`,
+  ];
+  if (domain) {
+    parts.push(`Domain=${domain}`);
+  }
+  if (secure) {
+    parts.push('Secure');
+  }
+
+  appendSetCookie(res, parts.join('; '));
+}
+
+export function clearLabSessionCookie(
+  req: IncomingMessage | ExpressRequest,
+  res: ServerResponse | ExpressResponse
+): void {
+  const domain = resolveCookieDomain(req.headers.host);
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${LAB_SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+  ];
+  if (domain) {
+    parts.push(`Domain=${domain}`);
+  }
+  if (secure) {
+    parts.push('Secure');
+  }
+
+  appendSetCookie(res, parts.join('; '));
+}
+
+export async function verifyLabProxyAccess(
+  req: IncomingMessage,
+  targetSlug: string,
+  sanitizeLabel: (input: string) => string
+): Promise<LabAccessResult> {
+  const cookies = parseCookies(req.headers.cookie);
+  const token = extractBearerToken(req) || cookies[LAB_SESSION_COOKIE_NAME];
+
+  if (!token) {
+    return {
+      ok: false,
+      statusCode: 401,
+      reason: 'missing_session',
+      title: 'Autentikim i nevojshëm',
+      message: 'Nuk keni një sesion aktiv. Hyni në portal dhe hapni laboratorin nga paneli juaj.',
+    };
+  }
+
+  let payload: LabJwtPayload;
+  try {
+    payload = jwt.verify(token, config.jwtSharedSecret, {
+      issuer: 'ctf-auth-vm1',
+    }) as LabJwtPayload;
+  } catch {
+    return {
+      ok: false,
+      statusCode: 401,
+      reason: 'invalid_or_expired_session',
+      title: 'Sesioni ka skaduar',
+      message: 'Sesioni juaj ka skaduar ose është i pavlefshëm. Hyni përsëri në portal.',
+    };
+  }
+
+  if (
+    !payload ||
+    typeof payload.id !== 'string' ||
+    !payload.id.trim() ||
+    typeof payload.username !== 'string' ||
+    !payload.username.trim() ||
+    (payload.role !== 'USER' && payload.role !== 'ADMIN')
+  ) {
+    return {
+      ok: false,
+      statusCode: 401,
+      reason: 'invalid_token_claims',
+      title: 'Sesion i pavlefshëm',
+      message: 'Sesioni nuk mund të verifikohej. Hyni përsëri në portal.',
+    };
+  }
+
+  const userSlug = sanitizeLabel(payload.username);
+  if (userSlug === targetSlug) {
+    return {
+      ok: true,
+      userId: payload.id,
+      username: payload.username,
+      role: payload.role,
+    };
+  }
+
+  if (payload.role === 'ADMIN') {
+    const dbUser = await prisma.user.findUnique({
+      where: { id: payload.id },
+      select: { role: true },
+    });
+    if (dbUser?.role === 'ADMIN') {
+      return {
+        ok: true,
+        userId: payload.id,
+        username: payload.username,
+        role: 'ADMIN',
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    statusCode: 403,
+    reason: 'owner_mismatch',
+    title: 'Akses i ndaluar',
+    message: 'Ky laborator i përket një studenti tjetër dhe nuk mund të hapet nga llogaria juaj.',
+    userId: payload.id,
+    username: payload.username,
+  };
+}

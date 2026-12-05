@@ -1,55 +1,76 @@
 import { Request, Response } from 'express';
-import { Role } from '@prisma/client';
+import { ReviewStatus, Role } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { nodePlacementService } from '../services/node-placement.service';
-
-interface UpsertUserBody {
-  id: string;
-  username: string;
-  email: string;
-  displayName: string;
-  role?: string;
-}
+import { getRankedScoreboard, getUserPointsTotals, getUserScoreboardRank } from '../lib/scoreboard';
+import { auditLog } from '../lib/audit-log';
+import { clearLabSessionCookie, setLabSessionCookie } from '../lib/lab-session';
 
 export const upsertUser = async (req: Request, res: Response): Promise<void> => {
-  const body = req.body as UpsertUserBody;
-
-  if (!body.id || !body.username || !body.email || !body.displayName) {
-    res.status(400).json({ error: 'Missing required fields: id, username, email, displayName' });
+  if (!req.user) {
+    res.status(401).json({ error: 'Not authenticated' });
     return;
   }
 
-  const role: Role = body.role === 'ADMIN' ? Role.ADMIN : Role.USER;
+  const body = (req.body || {}) as Partial<{ id: string; role: string }>;
+  if ((body.id && body.id !== req.user.id) || (body.role && body.role !== req.user.role)) {
+    auditLog('USER_SYNC_TAMPER_ATTEMPT', {
+      authenticatedUserId: req.user.id,
+      authenticatedUsername: req.user.username,
+      authenticatedRole: req.user.role,
+      attemptedBodyId: body.id ?? null,
+      attemptedBodyRole: body.role ?? null,
+      ip: req.ip,
+    });
+  }
+
+  const role: Role = req.user.role === 'ADMIN' ? Role.ADMIN : Role.USER;
+  const username = req.user.username.trim();
+  const email = (req.user.email || `${username}@harryfultz.local`).trim();
+  const displayName = (req.user.displayName || username).trim();
 
   try {
     const user = await prisma.user.upsert({
-      where: { id: body.id },
+      where: { id: req.user.id },
       create: {
-        id: body.id,
-        username: body.username,
-        email: body.email,
-        displayName: body.displayName,
+        id: req.user.id,
+        username,
+        email,
+        displayName,
         role,
       },
       update: {
-        username: body.username,
-        email: body.email,
-        displayName: body.displayName,
+        username,
+        email,
+        displayName,
         role,
       },
     });
 
-    // Pre-determine the optimal Proxmox node (pms1, pms2, pms3) for this user on sync
+    // Pre-determine the optimal placement node for this user on sync
     const placement = await nodePlacementService
       .evaluateAndAssignUserNode(user.id)
       .catch(() => null);
 
+    setLabSessionCookie(req, res);
+
+    const isAdmin = user.role === Role.ADMIN;
     res.status(200).json({
       user: {
-        ...user,
-        assignedNode: placement?.recommendedNode ?? user.assignedNode,
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        displayName: user.displayName,
+        role: user.role,
+        level: user.level,
+        ...(isAdmin
+          ? {
+              preferredNode: user.preferredNode,
+              assignedNode: placement?.recommendedNode ?? user.assignedNode,
+            }
+          : {}),
       },
-      nodeRecommendation: placement,
+      ...(isAdmin ? { nodeRecommendation: placement } : {}),
     });
   } catch (err) {
     console.error('[UserController] upsertUser error:', err);
@@ -85,10 +106,18 @@ export const getMe = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const placement = await nodePlacementService
-      .evaluateAndAssignUserNode(user.id)
-      .catch(() => null);
+    const [placement, pointTotals, rankInfo, pendingReviews] = await Promise.all([
+      nodePlacementService.evaluateAndAssignUserNode(user.id).catch(() => null),
+      getUserPointsTotals(user.id),
+      getUserScoreboardRank(user.id),
+      prisma.verificationRequest.count({
+        where: { userId: user.id, status: ReviewStatus.PENDING },
+      }),
+    ]);
 
+    setLabSessionCookie(req, res);
+
+    const isAdmin = user.role === Role.ADMIN;
     res.status(200).json({
       user: {
         id: user.id,
@@ -96,17 +125,108 @@ export const getMe = async (req: Request, res: Response): Promise<void> => {
         email: user.email,
         displayName: user.displayName,
         role: user.role,
-        preferredNode: user.preferredNode,
-        assignedNode: placement?.recommendedNode ?? user.assignedNode,
+        level: user.level,
+        ...(isAdmin
+          ? {
+              preferredNode: user.preferredNode,
+              assignedNode: placement?.recommendedNode ?? user.assignedNode,
+            }
+          : {}),
         createdAt: user.createdAt,
         updatedAt: user.updatedAt,
         activeInstanceCount: user._count.instances,
         submissionCount: user._count.submissions,
+        solvedCount: pointTotals.solvedCount,
+        submissionPoints: pointTotals.submissionPoints,
+        adjustmentPoints: pointTotals.adjustmentPoints,
+        totalPoints: pointTotals.totalPoints,
+        rank: rankInfo.rank,
+        totalRanked: rankInfo.totalRanked,
+        pendingReviewCount: pendingReviews,
       },
-      nodeRecommendation: placement,
+      ...(isAdmin ? { nodeRecommendation: placement } : {}),
     });
   } catch (err) {
     console.error('[UserController] getMe error:', err);
     res.status(500).json({ error: 'Failed to retrieve user' });
   }
+};
+
+export const getMySubmissions = async (req: Request, res: Response): Promise<void> => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Not authenticated' });
+    return;
+  }
+
+  try {
+    const [submissions, requests, adjustments, pointTotals] = await Promise.all([
+      prisma.submission.findMany({
+        where: { userId: req.user.id },
+        orderBy: { solvedAt: 'desc' },
+        include: {
+          challenge: {
+            select: {
+              id: true,
+              slug: true,
+              name: true,
+              category: true,
+              difficulty: true,
+              points: true,
+            },
+          },
+        },
+      }),
+      prisma.verificationRequest.findMany({
+        where: { userId: req.user.id },
+        orderBy: { createdAt: 'desc' },
+        include: {
+          challenge: {
+            select: { id: true, slug: true, name: true, points: true },
+          },
+        },
+      }),
+      prisma.pointAdjustment.findMany({
+        where: { userId: req.user.id },
+        orderBy: { createdAt: 'desc' },
+      }),
+      getUserPointsTotals(req.user.id),
+    ]);
+
+    res.status(200).json({
+      totalPoints: pointTotals.totalPoints,
+      submissionPoints: pointTotals.submissionPoints,
+      adjustmentPoints: pointTotals.adjustmentPoints,
+      solvedCount: pointTotals.solvedCount,
+      submissions: submissions.map((s) => ({
+        id: s.id,
+        challengeId: s.challengeId,
+        challenge: s.challenge,
+        verificationMethod: s.verificationMethod,
+        points: s.points,
+        scoreBreakdown: s.scoreBreakdown,
+        notes: s.notes,
+        solvedAt: s.solvedAt,
+      })),
+      requests,
+      adjustments,
+    });
+  } catch (err) {
+    console.error('[UserController] getMySubmissions error:', err);
+    res.status(500).json({ error: 'Failed to retrieve submissions' });
+  }
+};
+
+export const getPublicScoreboard = async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const ranked = await getRankedScoreboard(100);
+    res.status(200).json(ranked);
+  } catch (err) {
+    console.error('[UserController] getPublicScoreboard error:', err);
+    res.status(500).json({ error: 'Failed to retrieve scoreboard' });
+  }
+};
+
+export const logoutSession = (req: Request, res: Response): void => {
+  clearLabSessionCookie(req, res);
+  res.status(200).json({ ok: true });
 };

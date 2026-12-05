@@ -1,15 +1,19 @@
+import http from 'node:http';
 import express from 'express';
 import cors from 'cors';
 import { config } from './config';
 import { prisma } from './lib/prisma';
 import { startCleanupWorker } from './services/cleanup.worker';
 import { provisionTracker } from './services/provision-tracker.service';
+import { labProxyService } from './services/lab-proxy.service';
 import userRoutes from './routes/user.routes';
 import instanceRoutes from './routes/instance.routes';
 import adminRoutes from './routes/admin.routes';
 import challengeRoutes from './routes/challenge.routes';
+import verifyRoutes from './routes/verify.routes';
 
 const app = express();
+app.set('trust proxy', 1);
 
 // CORS
 app.use(
@@ -17,12 +21,12 @@ app.use(
     origin: config.corsOrigins,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Verify-Token'],
   }),
 );
 
 // Body parsers
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // Health check (no auth)
@@ -35,6 +39,7 @@ app.use('/api/users', userRoutes);
 app.use('/api/instances', instanceRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/challenges', challengeRoutes);
+app.use('/api/verify', verifyRoutes);
 
 // 404 handler
 app.use((_req, res) => {
@@ -82,11 +87,32 @@ async function main(): Promise<void> {
   startCleanupWorker();
   await provisionTracker.resumePendingInstances();
 
-  // Start server
-  const server = app.listen(config.port, () => {
+  // Start server (route wildcard lab subdomains before Express middleware consumes request streams)
+  const server = http.createServer((req, res) => {
+    if (labProxyService.shouldProxyHost(req.headers.host)) {
+      void labProxyService.handleHttpRequest(req, res);
+      return;
+    }
+    app(req as any, res as any);
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    if (labProxyService.shouldProxyHost(req.headers.host)) {
+      void labProxyService.handleUpgradeRequest(req, socket, head);
+      return;
+    }
+    socket.destroy();
+  });
+
+  server.listen(config.port, () => {
     console.log(
       `[Server] Core Backend running on port ${config.port} in ${config.nodeEnv} mode`,
     );
+    if (config.labProxy.enabled) {
+      console.log(
+        `[LabProxy] Enabled: ${config.labProxy.protocol}://<username>${config.labProxy.separator}${config.labProxy.domain}`,
+      );
+    }
   });
 
   // Graceful shutdown

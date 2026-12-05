@@ -22,19 +22,34 @@ enum InstanceStatus {
   FAILED
 }
 
+enum ReviewStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum ChallengeAccessStatus {
+  NORMAL
+  BLOCKED
+}
+
 model User {
   id            String       @id @default(uuid())
   username      String       @unique
   email         String       @unique
   displayName   String
   role          Role         @default(USER)
+  level         String       @default("Easy") // Easy, Medium, Hard, Expert, Legendary
   preferredNode String       @default("AUTO") // AUTO, pms1, pms2, pms3
   assignedNode  String?      // Pre-determined optimal Proxmox node for this user
   createdAt     DateTime     @default(now())
   updatedAt     DateTime     @updatedAt
-  instances     Instance[]
-  submissions   Submission[]
-  sessions      Session[]
+  instances            Instance[]
+  submissions          Submission[]
+  sessions             Session[]
+  verificationRequests VerificationRequest[]
+  pointAdjustments     PointAdjustment[]
+  challengeAccesses    ChallengeUserAccess[]
 
   @@map("users")
 }
@@ -61,6 +76,7 @@ model Challenge {
   category       String       @default("Web Security")
   difficulty     String       @default("Medium")
   points         Int          @default(500)
+  isEnabled      Boolean      @default(true)
   
   // Runtime & Orchestration
   runtimeType    String       @default("PROXMOX_CT") // PROXMOX_CT, PROXMOX_VM, DOCKER
@@ -73,11 +89,24 @@ model Challenge {
   storagePool    String       @default("local-lvm")  // Storage pool on target node
   connectionType String       @default("HTTP")       // HTTP, SSH, TCP
   
-  dockerImage    String       @default("bkimminich/juice-shop:v16.0.0")
-  internalPort   Int          @default(3000)
-  createdAt      DateTime     @default(now())
-  instances      Instance[]
-  submissions    Submission[]
+  dockerImage          String                @default("bkimminich/juice-shop:v16.0.0")
+  internalPort         Int                   @default(3000)
+  links                Json                  @default("[]")
+
+  // Verification & Scoring (FLAG, AUTO_CHECK, MANUAL)
+  verificationType     String                @default("FLAG")
+  flag                 String?
+  dynamicFlag          Boolean               @default(false)
+  flagCaseSensitive    Boolean               @default(true)
+  autoCheckType        String                @default("HTTP_API")
+  autoCheckConfig      Json                  @default("{}")
+  manualInstructions   String?
+
+  createdAt            DateTime              @default(now())
+  instances            Instance[]
+  submissions          Submission[]
+  verificationRequests VerificationRequest[]
+  userAccesses         ChallengeUserAccess[]
 
   @@map("challenges")
 }
@@ -90,38 +119,106 @@ model Instance {
   challenge     Challenge      @relation(fields: [challengeId], references: [id], onDelete: Cascade)
   
   // Proxmox / Runtime specific identifiers
-  vmid          Int?           @unique
-  proxmoxNode   String?
-  ipAddress     String?
-  connectionUrl String?
+  vmid            Int?           @unique
+  lastVmid        Int?
+  proxmoxNode     String?
+  ipAddress       String?
+  connectionUrl   String?
 
-  containerId   String?        @unique
-  containerName String         @unique
-  subdomain     String         @unique
-  hostUrl       String
-  remoteNodeIp  String         // IP address of Challenge Host or Proxmox Node
-  internalPort  Int            @default(3000)
-  status        InstanceStatus @default(PROVISIONING)
-  
-  createdAt     DateTime       @default(now())
-  expiresAt     DateTime
-  stoppedAt     DateTime?
+  containerId     String?        @unique
+  containerName   String         @unique
+  subdomain       String         @unique
+  hostUrl         String
+  remoteNodeIp    String         // IP address of Challenge Host or Proxmox Node
+  internalPort    Int            @default(3000)
+  status          InstanceStatus @default(PROVISIONING)
+
+  attemptNumber   Int            @default(1)
+  extensionsCount Int            @default(0)
+  stopReason      String?
+  dynamicFlag     String?
+  verifyToken     String?        @unique
+
+  createdAt       DateTime       @default(now())
+  startedAt       DateTime?
+  expiresAt       DateTime
+  stoppedAt       DateTime?
 
   @@index([userId, status])
+  @@index([userId, createdAt])
   @@index([expiresAt, status])
   @@map("instances")
 }
 
 model Submission {
-  id          String    @id @default(uuid())
-  userId      String
-  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  challengeId String
-  challenge   Challenge @relation(fields: [challengeId], references: [id], onDelete: Cascade)
-  flag        String
-  points      Int
-  solvedAt    DateTime  @default(now())
+  id                 String    @id @default(uuid())
+  userId             String
+  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  challengeId        String
+  challenge          Challenge @relation(fields: [challengeId], references: [id], onDelete: Cascade)
+  instanceId         String?
+  flag               String
+  verificationMethod String    @default("FLAG")
+  points             Int
+  scoreBreakdown     Json      @default("{}")
+  notes              String?
+  reviewedById       String?
+  solvedAt           DateTime  @default(now())
 
   @@unique([userId, challengeId])
   @@map("submissions")
+}
+
+model PointAdjustment {
+  id          String   @id @default(uuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deltaPoints Int
+  reason      String
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@map("point_adjustments")
+}
+
+model VerificationRequest {
+  id            String       @id @default(uuid())
+  userId        String
+  user          User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  challengeId   String
+  challenge     Challenge    @relation(fields: [challengeId], references: [id], onDelete: Cascade)
+  instanceId    String?
+  status        ReviewStatus @default(PENDING)
+  submissionUrl String?
+  notes         String
+  reviewerNotes String?
+  reviewedById  String?
+  reviewedAt    DateTime?
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  @@index([userId, challengeId, status])
+  @@index([status, createdAt])
+  @@map("verification_requests")
+}
+
+model ChallengeUserAccess {
+  id            String                @id @default(uuid())
+  userId        String
+  user          User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  challengeId   String
+  challenge     Challenge             @relation(fields: [challengeId], references: [id], onDelete: Cascade)
+  status        ChallengeAccessStatus @default(NORMAL)
+  penaltyPoints Int                   @default(0)
+  reason        String?
+  blockedAt     DateTime?
+  unblockedAt   DateTime?
+  unblockedById String?
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+
+  @@unique([userId, challengeId])
+  @@index([status, blockedAt])
+  @@map("challenge_user_access")
 }
