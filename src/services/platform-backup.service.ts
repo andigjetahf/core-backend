@@ -30,6 +30,7 @@ export interface PlatformBackupSnapshotInfo {
   exportedAt: string | null;
   exportedBy: string | null;
   bankIncluded: boolean;
+  siaIncluded?: boolean;
   counts: Record<string, number>;
 }
 
@@ -40,6 +41,8 @@ export interface PlatformBackupDocument {
   exportedBy: string;
   bankIncluded: boolean;
   bankError?: string | null;
+  siaIncluded?: boolean;
+  siaError?: string | null;
   counts: Record<string, number>;
   core: {
     systemSettings: any[];
@@ -63,6 +66,12 @@ export interface PlatformBackupDocument {
     transactions: any[];
     creditRequests: any[];
     settlementLogs: any[];
+  } | null;
+  sia?: {
+    configs: any[];
+    knowledge: any[];
+    conversations: any[];
+    messages: any[];
   } | null;
 }
 
@@ -187,6 +196,94 @@ async function restoreBankDatabase(
   }
 }
 
+async function exportSiaDatabase(): Promise<{
+  included: boolean;
+  error: string | null;
+  data: NonNullable<PlatformBackupDocument['sia']> | null;
+}> {
+  if (!config.siaInternalSecret) {
+    return {
+      included: false,
+      error: 'SIA_INTERNAL_SECRET nuk është konfiguruar te core-backend.',
+      data: null,
+    };
+  }
+
+  try {
+    const res = await fetch(`${config.siaServiceUrl}/api/internal/sia/export`, {
+      method: 'GET',
+      headers: {
+        'X-Internal-Secret': config.siaInternalSecret,
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+      return {
+        included: false,
+        error: errBody?.error || `Sia HTTP ${res.status}`,
+        data: null,
+      };
+    }
+
+    const body = (await res.json()) as { sia?: NonNullable<PlatformBackupDocument['sia']> };
+    if (!body?.sia) {
+      return { included: false, error: 'Përgjigje e zbrazët nga shërbimi i Sia AI.', data: null };
+    }
+    return { included: true, error: null, data: body.sia };
+  } catch (err: any) {
+    return {
+      included: false,
+      error: err?.message || 'Shërbimi i Sia AI nuk u arrit.',
+      data: null,
+    };
+  }
+}
+
+async function restoreSiaDatabase(
+  mode: PlatformRestoreMode,
+  siaData: NonNullable<PlatformBackupDocument['sia']>
+): Promise<{ restored: boolean; error: string | null; counts?: Record<string, number> }> {
+  if (!config.siaInternalSecret) {
+    return {
+      restored: false,
+      error: 'SIA_INTERNAL_SECRET nuk është konfiguruar te core-backend.',
+    };
+  }
+
+  try {
+    const res = await fetch(`${config.siaServiceUrl}/api/internal/sia/restore`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Internal-Secret': config.siaInternalSecret,
+      },
+      body: JSON.stringify({ mode, sia: siaData }),
+      signal: AbortSignal.timeout(30000),
+    });
+
+    const data = (await res.json().catch(() => null)) as {
+      success?: boolean;
+      error?: string;
+      counts?: Record<string, number>;
+    } | null;
+
+    if (!res.ok || !data?.success) {
+      return {
+        restored: false,
+        error: data?.error || `Sia restore HTTP ${res.status}`,
+      };
+    }
+    return { restored: true, error: null, counts: data.counts };
+  } catch (err: any) {
+    return {
+      restored: false,
+      error: err?.message || 'Sia restore failed',
+    };
+  }
+}
+
 export async function exportFullPlatformAndSnapshot(
   exportedBy: string,
   prefix = 'platform'
@@ -211,6 +308,7 @@ export async function exportFullPlatformAndSnapshot(
     bugReports,
     closedInstances,
     bankExport,
+    siaExport,
   ] = await Promise.all([
     prisma.systemSetting.findMany(),
     prisma.user.findMany({ orderBy: { createdAt: 'asc' } }),
@@ -234,6 +332,7 @@ export async function exportFullPlatformAndSnapshot(
       orderBy: { createdAt: 'asc' },
     }),
     exportBankDatabase(),
+    exportSiaDatabase(),
   ]);
 
   const serializedTeamProjects = teamChallengeProjects.map((p) => ({
@@ -280,6 +379,7 @@ export async function exportFullPlatformAndSnapshot(
   }));
 
   const bankData = bankExport.data;
+  const siaData = siaExport.data;
   const counts: Record<string, number> = {
     users: users.length,
     challenges: challenges.length,
@@ -299,6 +399,9 @@ export async function exportFullPlatformAndSnapshot(
     bankTransactions: bankData?.transactions?.length ?? 0,
     bankCreditRequests: bankData?.creditRequests?.length ?? 0,
     bankSettlementLogs: bankData?.settlementLogs?.length ?? 0,
+    siaKnowledge: siaData?.knowledge?.length ?? 0,
+    siaConversations: siaData?.conversations?.length ?? 0,
+    siaMessages: siaData?.messages?.length ?? 0,
   };
 
   const document: PlatformBackupDocument = {
@@ -308,6 +411,8 @@ export async function exportFullPlatformAndSnapshot(
     exportedBy,
     bankIncluded: bankExport.included,
     bankError: bankExport.error,
+    siaIncluded: siaExport.included,
+    siaError: siaExport.error,
     counts,
     core: {
       systemSettings,
@@ -326,6 +431,7 @@ export async function exportFullPlatformAndSnapshot(
       closedInstances,
     },
     bank: bankData,
+    sia: siaData,
   };
 
   const json = JSON.stringify(document, null, 2);
@@ -372,6 +478,7 @@ export async function listPlatformSnapshots(): Promise<PlatformBackupSnapshotInf
           exportedAt: parsed?.exportedAt ?? null,
           exportedBy: parsed?.exportedBy ?? null,
           bankIncluded: Boolean(parsed?.bankIncluded),
+          siaIncluded: Boolean(parsed?.siaIncluded),
           counts: parsed?.counts ?? {},
         };
       })
@@ -449,9 +556,11 @@ export async function restoreFullPlatform(opts: {
   mode: PlatformRestoreMode;
   dryRun: boolean;
   restoreBank: boolean;
+  restoreSia?: boolean;
   actor: string;
 }) {
   const { document, mode, dryRun, restoreBank, actor } = opts;
+  const restoreSia = opts.restoreSia !== false;
   const core = document.core;
 
   const incomingCounts: Record<string, number> = {
@@ -473,6 +582,9 @@ export async function restoreFullPlatform(opts: {
     bankTransactions: document.bank?.transactions?.length ?? 0,
     bankCreditRequests: document.bank?.creditRequests?.length ?? 0,
     bankSettlementLogs: document.bank?.settlementLogs?.length ?? 0,
+    siaKnowledge: document.sia?.knowledge?.length ?? 0,
+    siaConversations: document.sia?.conversations?.length ?? 0,
+    siaMessages: document.sia?.messages?.length ?? 0,
   };
 
   if (dryRun) {
@@ -488,6 +600,8 @@ export async function restoreFullPlatform(opts: {
       exportedBy: document.exportedBy,
       bankIncludedInBackup: Boolean(document.bank),
       willRestoreBank: Boolean(restoreBank && document.bank),
+      siaIncludedInBackup: Boolean(document.sia),
+      willRestoreSia: Boolean(restoreSia && document.sia),
       incomingCounts,
       currentCounts: {
         users: curUsers,
@@ -1089,6 +1203,15 @@ export async function restoreFullPlatform(opts: {
     bankResult = await restoreBankDatabase(mode, document.bank);
   }
 
+  let siaResult: { restored: boolean; error: string | null; counts?: Record<string, number> } = {
+    restored: false,
+    error: null,
+  };
+
+  if (restoreSia && document.sia) {
+    siaResult = await restoreSiaDatabase(mode, document.sia);
+  }
+
   return {
     success: true,
     dryRun: false,
@@ -1098,5 +1221,8 @@ export async function restoreFullPlatform(opts: {
     bankRequested: Boolean(restoreBank && document.bank),
     bankRestored: bankResult.restored,
     bankError: bankResult.error,
+    siaRequested: Boolean(restoreSia && document.sia),
+    siaRestored: siaResult.restored,
+    siaError: siaResult.error,
   };
 }

@@ -68,15 +68,22 @@ export const downloadPlatformBackupSnapshot = async (
 
 export const restorePlatformTotal = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { backupJson, backupData, backupFilename, mode: rawMode, dryRun, restoreBank } = (
-      req.body || {}
-    ) as {
+    const {
+      backupJson,
+      backupData,
+      backupFilename,
+      mode: rawMode,
+      dryRun,
+      restoreBank,
+      restoreSia,
+    } = (req.body || {}) as {
       backupJson?: string;
       backupData?: unknown;
       backupFilename?: string;
       mode?: string;
       dryRun?: boolean;
       restoreBank?: boolean;
+      restoreSia?: boolean;
     };
 
     const mode: PlatformRestoreMode = rawMode === 'replace_all' ? 'replace_all' : 'merge';
@@ -110,6 +117,7 @@ export const restorePlatformTotal = async (req: Request, res: Response): Promise
       mode,
       dryRun: Boolean(dryRun),
       restoreBank: restoreBank !== false,
+      restoreSia: restoreSia !== false,
       actor,
     });
 
@@ -118,6 +126,7 @@ export const restorePlatformTotal = async (req: Request, res: Response): Promise
         adminId: req.user?.id,
         mode,
         bankRestored: (result as any).bankRestored,
+        siaRestored: (result as any).siaRestored,
         safetyBackupFile: (result as any).safetyBackupFile,
       });
     }

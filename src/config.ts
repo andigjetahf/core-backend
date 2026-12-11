@@ -26,6 +26,8 @@ export const config = {
   challengeHostSecret: process.env.CHALLENGE_HOST_SECRET?.trim() || '',
   bankServiceUrl: getEnv('BANK_SERVICE_URL', 'http://192.168.200.17:5060').replace(/\/+$/, ''),
   bankInternalSecret: process.env.BANK_INTERNAL_SECRET?.trim() || '',
+  siaServiceUrl: getEnv('SIA_SERVICE_URL', 'http://192.168.200.16:5070').replace(/\/+$/, ''),
+  siaInternalSecret: process.env.SIA_INTERNAL_SECRET?.trim() || '',
   coreBackendInternalUrl: getEnv('CORE_BACKEND_INTERNAL_URL', 'http://192.168.200.13:5000').replace(/\/+$/, ''),
   vm5TraefikNetwork: getEnv('VM5_TRAEFIK_NETWORK', 'traefik_net'),
   ctfDomain: getEnv('CTF_DOMAIN', 'ctf.local'),
