@@ -6,6 +6,7 @@ import { prisma } from '../lib/prisma';
 import { challengeHostService } from './challenge-host.service';
 import { provisionTracker } from './provision-tracker.service';
 import { canUserAccessChallenge } from '../lib/difficulty';
+import { TEAM_LABELS_SQ } from '../lib/teams';
 import {
   evaluateHttpCheckResult,
   normalizeAutoCheckConfigFromDb,
@@ -394,6 +395,7 @@ export async function verifyFlagForUser(params: {
         points: true,
         isEnabled: true,
         difficulty: true,
+        targetTeam: true,
         verificationType: true,
         flag: true,
         dynamicFlag: true,
@@ -402,7 +404,7 @@ export async function verifyFlagForUser(params: {
     }),
     prisma.user.findUnique({
       where: { id: params.userId },
-      select: { role: true, level: true },
+      select: { role: true, level: true, team: true },
     }),
     prisma.submission.findUnique({
       where: {
@@ -455,6 +457,14 @@ export async function verifyFlagForUser(params: {
       statusCode: 403,
       solved: false,
       message: `Kjo sfidë kërkon kategorinë "${challenge.difficulty}".`,
+    };
+  }
+  if (challenge.targetTeam && effectiveRole !== 'ADMIN' && dbUser?.team !== challenge.targetTeam) {
+    return {
+      ok: false,
+      statusCode: 403,
+      solved: false,
+      message: `Kjo sfidë është e dedikuar vetëm për ${TEAM_LABELS_SQ[challenge.targetTeam]}.`,
     };
   }
 
@@ -1038,7 +1048,7 @@ export async function submitManualVerificationForUser(params: {
 
   const [challenge, dbUser, existingSubmission, latestInstance, accessInfo] = await Promise.all([
     prisma.challenge.findUnique({ where: { id: params.challengeId } }),
-    prisma.user.findUnique({ where: { id: params.userId }, select: { role: true, level: true } }),
+    prisma.user.findUnique({ where: { id: params.userId }, select: { role: true, level: true, team: true } }),
     prisma.submission.findUnique({
       where: { userId_challengeId: { userId: params.userId, challengeId: params.challengeId } },
     }),
@@ -1084,6 +1094,13 @@ export async function submitManualVerificationForUser(params: {
       ok: false,
       statusCode: 403,
       message: `Kjo sfidë kërkon kategorinë "${challenge.difficulty}".`,
+    };
+  }
+  if (challenge.targetTeam && effectiveRole !== 'ADMIN' && dbUser?.team !== challenge.targetTeam) {
+    return {
+      ok: false,
+      statusCode: 403,
+      message: `Kjo sfidë është e dedikuar vetëm për ${TEAM_LABELS_SQ[challenge.targetTeam]}.`,
     };
   }
 

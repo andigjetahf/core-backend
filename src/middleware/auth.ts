@@ -8,7 +8,13 @@ export interface JwtPayload {
   email: string;
   displayName: string;
   role: 'ADMIN' | 'USER';
+  isTester?: boolean;
   ldapDn: string;
+  impersonatedBy?: {
+    id: string;
+    username: string;
+    displayName: string;
+  };
 }
 
 declare global {

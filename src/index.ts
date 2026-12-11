@@ -11,6 +11,11 @@ import instanceRoutes from './routes/instance.routes';
 import adminRoutes from './routes/admin.routes';
 import challengeRoutes from './routes/challenge.routes';
 import verifyRoutes from './routes/verify.routes';
+import internalBankRoutes from './routes/internal-bank.routes';
+import teamRoutes from './routes/team.routes';
+import systemRoutes from './routes/system.routes';
+import notificationRoutes from './routes/notification.routes';
+import reportRoutes from './routes/report.routes';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -25,8 +30,8 @@ app.use(
   }),
 );
 
-// Body parsers
-app.use(express.json({ limit: '5mb' }));
+// Body parsers (64mb supports base64 PDFs & full platform JSON restore payloads)
+app.use(express.json({ limit: '64mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // Health check (no auth)
@@ -40,6 +45,11 @@ app.use('/api/instances', instanceRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/challenges', challengeRoutes);
 app.use('/api/verify', verifyRoutes);
+app.use('/api/internal/bank', internalBankRoutes);
+app.use('/api/teams', teamRoutes);
+app.use('/api/system', systemRoutes);
+app.use('/api/notifications', notificationRoutes);
+app.use('/api/reports', reportRoutes);
 
 // 404 handler
 app.use((_req, res) => {

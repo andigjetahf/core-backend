@@ -8,7 +8,6 @@ import {
   killInstance,
   getScoreboard,
   listUsers,
-  createUser,
   updateUser,
   rebalanceUserNodes,
   deleteUser,
@@ -37,6 +36,12 @@ import {
   listChallengeBlocks,
   unblockChallengeForUser,
 } from '../controllers/admin.controller';
+import {
+  backupPlatformTotal,
+  downloadPlatformBackupSnapshot,
+  listPlatformBackupSnapshots,
+  restorePlatformTotal,
+} from '../controllers/platform-backup.controller';
 
 const router = Router();
 
@@ -49,9 +54,8 @@ router.post('/instances/:id/stop', killInstance);
 router.delete('/instances/:id', killInstance);
 router.get('/scoreboard', getScoreboard);
 
-// User Management CRUD & Per-User Node Placement
+// User Management (LDAP/AD synced users) & Per-User Node Placement
 router.get('/users', listUsers);
-router.post('/users', createUser);
 router.post('/users/rebalance', rebalanceUserNodes);
 router.put('/users/:id', updateUser);
 router.delete('/users/:id', deleteUser);
@@ -83,5 +87,11 @@ router.post('/users/:id/adjust-points', adjustUserTotalPoints);
 router.delete('/point-adjustments/:id', deletePointAdjustment);
 router.get('/challenge-blocks', listChallengeBlocks);
 router.post('/challenge-blocks/:id/unblock', unblockChallengeForUser);
+
+// Full Platform Backup / Restore (Core-Backend + Bank)
+router.get('/backup', backupPlatformTotal);
+router.get('/backups', listPlatformBackupSnapshots);
+router.get('/backups/:filename', downloadPlatformBackupSnapshot);
+router.post('/restore', restorePlatformTotal);
 
 export default router;

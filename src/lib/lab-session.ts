@@ -60,28 +60,55 @@ export function stripLabSessionFromCookieHeader(cookieHeader: string | undefined
   return kept.length > 0 ? kept.join('; ') : undefined;
 }
 
-function resolveCookieDomain(hostHeader: string | undefined): string | undefined {
-  if (!hostHeader) return undefined;
-  const host = hostHeader.split(':')[0].trim().toLowerCase();
-  if (!host || host === 'localhost' || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
-    return undefined;
+function extractHostnameFromHeader(rawValue: string | string[] | undefined): string | null {
+  const first = Array.isArray(rawValue) ? rawValue[0] : rawValue;
+  if (!first || typeof first !== 'string') return null;
+  const candidate = first.split(',')[0].trim();
+  if (!candidate) return null;
+  try {
+    if (candidate.startsWith('http://') || candidate.startsWith('https://')) {
+      return new URL(candidate).hostname.toLowerCase();
+    }
+  } catch {
+    // fall through
   }
+  return candidate.split(':')[0].trim().toLowerCase() || null;
+}
 
+function getCandidatePublicHostnames(req: IncomingMessage | ExpressRequest): string[] {
+  const candidates = [
+    extractHostnameFromHeader(req.headers['x-forwarded-host']),
+    extractHostnameFromHeader(req.headers.origin),
+    extractHostnameFromHeader(req.headers.referer),
+    extractHostnameFromHeader(req.headers.host),
+  ];
+  return candidates.filter((h): h is string => Boolean(h));
+}
+
+function resolveCookieDomain(req: IncomingMessage | ExpressRequest): string | undefined {
   const proxyDomain = config.labProxy.domain;
   if (!proxyDomain) return undefined;
 
-  if (config.labProxy.separator === '.') {
-    if (host === proxyDomain || host.endsWith(`.${proxyDomain}`)) {
-      return `.${proxyDomain}`;
-    }
-    return undefined;
-  }
-
   const parts = proxyDomain.split('.').filter(Boolean);
   const parentDomain = parts.length >= 3 ? parts.slice(1).join('.') : proxyDomain;
-  if (host === proxyDomain || host === parentDomain || host.endsWith(`.${parentDomain}`)) {
-    return `.${parentDomain}`;
+
+  for (const host of getCandidatePublicHostnames(req)) {
+    if (host === 'localhost' || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+      continue;
+    }
+
+    if (config.labProxy.separator === '.') {
+      if (host === proxyDomain || host.endsWith(`.${proxyDomain}`)) {
+        return `.${proxyDomain}`;
+      }
+      continue;
+    }
+
+    if (host === proxyDomain || host === parentDomain || host.endsWith(`.${parentDomain}`)) {
+      return `.${parentDomain}`;
+    }
   }
+
   return undefined;
 }
 
@@ -94,7 +121,12 @@ function isHttpsRequest(req: IncomingMessage | ExpressRequest): boolean {
     const first = forwardedProto.split(',')[0].trim().toLowerCase();
     if (first === 'https') return true;
   }
-  return config.labProxy.protocol === 'https' && Boolean(resolveCookieDomain(req.headers.host));
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.toLowerCase() : '';
+  const referer = typeof req.headers.referer === 'string' ? req.headers.referer.toLowerCase() : '';
+  if (origin.startsWith('https://') || referer.startsWith('https://')) {
+    return true;
+  }
+  return config.labProxy.protocol === 'https' && Boolean(resolveCookieDomain(req));
 }
 
 function appendSetCookie(res: ServerResponse | ExpressResponse, cookieValue: string): void {
@@ -127,7 +159,7 @@ export function setLabSessionCookie(
   const resolvedToken = token ?? extractBearerToken(req);
   if (!resolvedToken) return;
 
-  const domain = resolveCookieDomain(req.headers.host);
+  const domain = resolveCookieDomain(req);
   const secure = isHttpsRequest(req);
   const parts = [
     `${LAB_SESSION_COOKIE_NAME}=${encodeURIComponent(resolvedToken)}`,
@@ -150,7 +182,7 @@ export function clearLabSessionCookie(
   req: IncomingMessage | ExpressRequest,
   res: ServerResponse | ExpressResponse
 ): void {
-  const domain = resolveCookieDomain(req.headers.host);
+  const domain = resolveCookieDomain(req);
   const secure = isHttpsRequest(req);
   const parts = [
     `${LAB_SESSION_COOKIE_NAME}=`,

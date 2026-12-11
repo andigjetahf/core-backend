@@ -24,6 +24,7 @@ export const listChallenges = async (req: Request, res: Response): Promise<void>
           difficulty: true,
           points: true,
           isEnabled: true,
+          targetTeam: true,
           runtimeType: true,
           proxmoxNode: true,
           templateNode: true,
@@ -46,7 +47,7 @@ export const listChallenges = async (req: Request, res: Response): Promise<void>
       userId
         ? prisma.user.findUnique({
             where: { id: userId },
-            select: { level: true, role: true },
+            select: { level: true, role: true, team: true },
           })
         : Promise.resolve(null),
       userId
@@ -85,9 +86,16 @@ export const listChallenges = async (req: Request, res: Response): Promise<void>
 
     const effectiveRole = dbUser?.role ?? req.user?.role;
     const effectiveLevel = dbUser?.level ?? 'Easy';
+    const effectiveTeam = dbUser?.team ?? null;
 
     const visibleChallenges = challenges
-      .filter((ch) => canUserAccessChallenge(effectiveRole, effectiveLevel, ch.difficulty))
+      .filter((ch) => {
+        if (!canUserAccessChallenge(effectiveRole, effectiveLevel, ch.difficulty)) return false;
+        if (ch.targetTeam && effectiveRole !== 'ADMIN' && ch.targetTeam !== effectiveTeam) {
+          return false;
+        }
+        return true;
+      })
       .sort((a, b) => {
         const catCmp = a.category.localeCompare(b.category);
         if (catCmp !== 0) return catCmp;

@@ -10,6 +10,7 @@ import { labProxyService } from '../services/lab-proxy.service';
 import { waitForBackendTargetReady } from '../services/readiness.service';
 import { config } from '../config';
 import { canUserAccessChallenge } from '../lib/difficulty';
+import { TEAM_LABELS_SQ } from '../lib/teams';
 import { generateDynamicFlag } from '../lib/challenge-verification';
 import { runAutoCheckForInstance } from '../services/verification.service';
 import { auditLog } from '../lib/audit-log';
@@ -122,11 +123,6 @@ function enrichInstancePayload(
     delete sanitized.containerId;
     delete sanitized.containerName;
     delete sanitized.subdomain;
-    delete sanitized.hostUrl;
-    const connType = String(sanitized.challenge?.connectionType || '').toUpperCase();
-    if (connType !== 'SSH' && connType !== 'TCP') {
-      delete sanitized.ipAddress;
-    }
   }
   return sanitized;
 }
@@ -350,7 +346,7 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
         }),
         prisma.user.findUnique({
           where: { id: req.user.id },
-          select: { level: true, role: true },
+          select: { level: true, role: true, team: true },
         }),
         prisma.instance.count({
           where: { userId: req.user.id, challengeId },
@@ -405,9 +401,17 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
 
     const userRole = dbUser?.role ?? req.user.role;
     const userLevel = dbUser?.level ?? 'Easy';
+    const userTeam = dbUser?.team ?? null;
     if (!canUserAccessChallenge(userRole, userLevel, challenge.difficulty)) {
       res.status(403).json({
         error: `Kjo sfidë kërkon kategorinë "${challenge.difficulty}". Kategoria juaj aktuale është "${userLevel}".`,
+      });
+      return;
+    }
+
+    if (challenge.targetTeam && userRole !== 'ADMIN' && userTeam !== challenge.targetTeam) {
+      res.status(403).json({
+        error: `Kjo sfidë është e dedikuar vetëm për ${TEAM_LABELS_SQ[challenge.targetTeam]}.`,
       });
       return;
     }

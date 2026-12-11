@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { authenticate } from '../middleware/auth';
+import { requireNotInMaintenance } from '../lib/maintenance';
 import {
   getPlacementRecommendation,
   getMyInstance,
@@ -11,11 +12,13 @@ import {
 
 const router = Router();
 
-router.get('/placement', authenticate, getPlacementRecommendation);
-router.get('/me', authenticate, getMyInstance);
-router.get('/history', authenticate, getMyInstanceHistory);
-router.post('/start', authenticate, startMyInstance);
-router.post('/stop', authenticate, stopMyInstance);
-router.post('/extend', authenticate, extendMyInstance);
+router.use(authenticate, requireNotInMaintenance);
+
+router.get('/placement', getPlacementRecommendation);
+router.get('/me', getMyInstance);
+router.get('/history', getMyInstanceHistory);
+router.post('/start', startMyInstance);
+router.post('/stop', stopMyInstance);
+router.post('/extend', extendMyInstance);
 
 export default router;

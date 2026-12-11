@@ -25,27 +25,136 @@ export const upsertUser = async (req: Request, res: Response): Promise<void> => 
   }
 
   const role: Role = req.user.role === 'ADMIN' ? Role.ADMIN : Role.USER;
+  const isTester = Boolean(req.user.isTester);
   const username = req.user.username.trim();
   const email = (req.user.email || `${username}@harryfultz.local`).trim();
   const displayName = (req.user.displayName || username).trim();
 
   try {
-    const user = await prisma.user.upsert({
+    let user = await prisma.user.findUnique({
       where: { id: req.user.id },
-      create: {
-        id: req.user.id,
-        username,
-        email,
-        displayName,
-        role,
-      },
-      update: {
-        username,
-        email,
-        displayName,
-        role,
-      },
     });
+
+    if (user) {
+      user = await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          username,
+          email,
+          displayName,
+          role,
+          ...(req.user.isTester !== undefined ? { isTester } : {}),
+        },
+      });
+    } else {
+      const existingLegacy =
+        (await prisma.user.findFirst({
+          where: { username: { equals: username, mode: 'insensitive' } },
+        })) ??
+        (await prisma.user.findFirst({
+          where: { email: { equals: email, mode: 'insensitive' } },
+        }));
+
+      if (existingLegacy) {
+        const tempTag = `__migrating_${existingLegacy.id}`;
+        user = await prisma.$transaction(async (tx) => {
+          await tx.user.update({
+            where: { id: existingLegacy.id },
+            data: {
+              username: tempTag,
+              email: `${tempTag}@migrating.local`,
+            },
+          });
+
+          const migrated = await tx.user.create({
+            data: {
+              id: req.user!.id,
+              username,
+              email,
+              displayName,
+              role,
+              isTester,
+              level: existingLegacy.level,
+              preferredNode: existingLegacy.preferredNode,
+              assignedNode: existingLegacy.assignedNode,
+              createdAt: existingLegacy.createdAt,
+            },
+          });
+
+          await Promise.all([
+            tx.session.updateMany({
+              where: { userId: existingLegacy.id },
+              data: { userId: migrated.id },
+            }),
+            tx.instance.updateMany({
+              where: { userId: existingLegacy.id },
+              data: { userId: migrated.id },
+            }),
+            tx.submission.updateMany({
+              where: { userId: existingLegacy.id },
+              data: { userId: migrated.id },
+            }),
+            tx.verificationRequest.updateMany({
+              where: { userId: existingLegacy.id },
+              data: { userId: migrated.id },
+            }),
+            tx.pointAdjustment.updateMany({
+              where: { userId: existingLegacy.id },
+              data: { userId: migrated.id },
+            }),
+            tx.pointConversion.updateMany({
+              where: { userId: existingLegacy.id },
+              data: { userId: migrated.id },
+            }),
+            tx.challengeUserAccess.updateMany({
+              where: { userId: existingLegacy.id },
+              data: { userId: migrated.id },
+            }),
+            tx.teamChallengeProject.updateMany({
+              where: { uploadedById: existingLegacy.id },
+              data: { uploadedById: migrated.id },
+            }),
+            tx.teamPointAward.updateMany({
+              where: { userId: existingLegacy.id },
+              data: { userId: migrated.id },
+            }),
+            tx.notificationRead.updateMany({
+              where: { userId: existingLegacy.id },
+              data: { userId: migrated.id },
+            }),
+            tx.bugReport.updateMany({
+              where: { userId: existingLegacy.id },
+              data: { userId: migrated.id },
+            }),
+          ]);
+
+          await tx.user.delete({
+            where: { id: existingLegacy.id },
+          });
+
+          return migrated;
+        });
+
+        auditLog('LDAP_LEGACY_USER_MIGRATED', {
+          previousUserId: existingLegacy.id,
+          newUserId: user.id,
+          username: user.username,
+          role: user.role,
+          ip: req.ip,
+        });
+      } else {
+        user = await prisma.user.create({
+          data: {
+            id: req.user.id,
+            username,
+            email,
+            displayName,
+            role,
+            isTester,
+          },
+        });
+      }
+    }
 
     // Pre-determine the optimal placement node for this user on sync
     const placement = await nodePlacementService
@@ -63,6 +172,9 @@ export const upsertUser = async (req: Request, res: Response): Promise<void> => 
         displayName: user.displayName,
         role: user.role,
         level: user.level,
+        team: user.team ?? null,
+        isTester: Boolean(user.isTester || req.user.isTester),
+        impersonatedBy: req.user.impersonatedBy ?? null,
         ...(isAdmin
           ? {
               preferredNode: user.preferredNode,
@@ -126,6 +238,9 @@ export const getMe = async (req: Request, res: Response): Promise<void> => {
         displayName: user.displayName,
         role: user.role,
         level: user.level,
+        team: user.team ?? null,
+        isTester: Boolean(user.isTester || req.user.isTester),
+        impersonatedBy: req.user.impersonatedBy ?? null,
         ...(isAdmin
           ? {
               preferredNode: user.preferredNode,
@@ -137,8 +252,12 @@ export const getMe = async (req: Request, res: Response): Promise<void> => {
         activeInstanceCount: user._count.instances,
         submissionCount: user._count.submissions,
         solvedCount: pointTotals.solvedCount,
+        teamWinsCount: pointTotals.teamWinsCount,
         submissionPoints: pointTotals.submissionPoints,
+        teamPoints: pointTotals.teamPoints,
         adjustmentPoints: pointTotals.adjustmentPoints,
+        historicalPoints: pointTotals.historicalPoints,
+        convertedPoints: pointTotals.convertedPoints,
         totalPoints: pointTotals.totalPoints,
         rank: rankInfo.rank,
         totalRanked: rankInfo.totalRanked,
@@ -159,7 +278,7 @@ export const getMySubmissions = async (req: Request, res: Response): Promise<voi
   }
 
   try {
-    const [submissions, requests, adjustments, pointTotals] = await Promise.all([
+    const [submissions, requests, adjustments, conversions, teamAwards, pointTotals] = await Promise.all([
       prisma.submission.findMany({
         where: { userId: req.user.id },
         orderBy: { solvedAt: 'desc' },
@@ -189,14 +308,32 @@ export const getMySubmissions = async (req: Request, res: Response): Promise<voi
         where: { userId: req.user.id },
         orderBy: { createdAt: 'desc' },
       }),
+      prisma.pointConversion.findMany({
+        where: { userId: req.user.id },
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.teamPointAward.findMany({
+        where: { userId: req.user.id },
+        orderBy: { createdAt: 'desc' },
+        include: {
+          project: {
+            select: { id: true, title: true, team: true, totalPointsAwarded: true, memberCountAtVerdict: true },
+          },
+        },
+      }),
       getUserPointsTotals(req.user.id),
     ]);
 
     res.status(200).json({
       totalPoints: pointTotals.totalPoints,
+      historicalPoints: pointTotals.historicalPoints,
+      convertedPoints: pointTotals.convertedPoints,
       submissionPoints: pointTotals.submissionPoints,
+      teamPoints: pointTotals.teamPoints,
       adjustmentPoints: pointTotals.adjustmentPoints,
       solvedCount: pointTotals.solvedCount,
+      teamWinsCount: pointTotals.teamWinsCount,
+      teamAwards,
       submissions: submissions.map((s) => ({
         id: s.id,
         challengeId: s.challengeId,
@@ -209,6 +346,7 @@ export const getMySubmissions = async (req: Request, res: Response): Promise<voi
       })),
       requests,
       adjustments,
+      conversions,
     });
   } catch (err) {
     console.error('[UserController] getMySubmissions error:', err);

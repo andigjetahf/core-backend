@@ -1,11 +1,14 @@
 import { Request, Response } from 'express';
-import { ChallengeAccessStatus, InstanceStatus, Prisma, ReviewStatus, Role } from '@prisma/client';
+import { ChallengeAccessStatus, InstanceStatus, Prisma, ReviewStatus, Role, TeamType, TeamVerdictStatus } from '@prisma/client';
 import { prisma } from '../lib/prisma';
+import { isValidTeamInput, normalizeTeamType } from '../lib/teams';
 import { dockerService } from '../services/docker.service';
 import { challengeHostService } from '../services/challenge-host.service';
 import { nodePlacementService } from '../services/node-placement.service';
 import { provisionTracker } from '../services/provision-tracker.service';
 import { labProxyService } from '../services/lab-proxy.service';
+import { deprovisionTrackedInstance } from '../lib/deprovision';
+import { getMaintenanceState } from '../lib/maintenance';
 import { getDifficultyRank, normalizeDifficulty } from '../lib/difficulty';
 import { parseChallengesCsv } from '../lib/challenge-csv';
 import {
@@ -150,6 +153,15 @@ export const getOverview = async (_req: Request, res: Response): Promise<void> =
       totalAttemptsCount,
       blockedChallengesCount,
       rankedTop,
+      redMembersCount,
+      purpleMembersCount,
+      blueMembersCount,
+      pendingTeamProjectsCount,
+      teamWinsCount,
+      testersCount,
+      openBugReportsCount,
+      activeNotificationsCount,
+      maintenanceState,
     ] = await Promise.all([
       prisma.user.count(),
       prisma.instance.count({
@@ -165,6 +177,15 @@ export const getOverview = async (_req: Request, res: Response): Promise<void> =
         where: { status: ChallengeAccessStatus.BLOCKED },
       }),
       getRankedScoreboard(1),
+      prisma.user.count({ where: { team: TeamType.RED } }),
+      prisma.user.count({ where: { team: TeamType.PURPLE } }),
+      prisma.user.count({ where: { team: TeamType.BLUE } }),
+      prisma.teamChallengeProject.count({ where: { status: TeamVerdictStatus.PENDING } }),
+      prisma.teamChallengeProject.count({ where: { status: TeamVerdictStatus.WON } }),
+      prisma.user.count({ where: { isTester: true } }),
+      prisma.bugReport.count({ where: { status: { in: ['OPEN', 'REVIEWING'] } } }),
+      prisma.notification.count({ where: { isActive: true } }),
+      getMaintenanceState(),
     ]);
 
     const topLeaderScore = rankedTop[0]?.totalPoints ?? 0;
@@ -180,6 +201,15 @@ export const getOverview = async (_req: Request, res: Response): Promise<void> =
       blockedChallengesCount,
       topLeaderScore,
       topLeaderName,
+      redMembersCount,
+      purpleMembersCount,
+      blueMembersCount,
+      pendingTeamProjectsCount,
+      teamWinsCount,
+      testersCount,
+      openBugReportsCount,
+      activeNotificationsCount,
+      maintenanceEnabled: maintenanceState.maintenanceEnabled,
       overview: {
         totalUsers,
         activeInstances,
@@ -190,6 +220,15 @@ export const getOverview = async (_req: Request, res: Response): Promise<void> =
         blockedChallengesCount,
         topLeaderScore,
         topLeaderName,
+        redMembersCount,
+        purpleMembersCount,
+        blueMembersCount,
+        pendingTeamProjectsCount,
+        teamWinsCount,
+        testersCount,
+        openBugReportsCount,
+        activeNotificationsCount,
+        maintenanceEnabled: maintenanceState.maintenanceEnabled,
       },
     });
   } catch (err) {
@@ -339,30 +378,6 @@ export const listInstanceHistory = async (_req: Request, res: Response): Promise
   }
 };
 
-async function deprovisionTrackedInstance(inst: {
-  id: string;
-  vmid?: number | null;
-  proxmoxNode?: string | null;
-  containerId?: string | null;
-  containerName?: string | null;
-  hostUrl?: string | null;
-}, runtimeType?: string): Promise<void> {
-  provisionTracker.stopTracking(inst.id);
-  if (inst.hostUrl?.startsWith('provisioning://')) {
-    const jobId = inst.hostUrl.slice('provisioning://'.length);
-    await challengeHostService.cancelProvisionJob(jobId);
-  }
-  if (inst.containerId || inst.vmid) {
-    await challengeHostService.deprovision({
-      vmid: inst.vmid,
-      proxmoxNode: inst.proxmoxNode,
-      runtimeType,
-      containerId: inst.containerId,
-      containerName: inst.containerName,
-    });
-  }
-}
-
 export const killInstance = async (req: Request, res: Response): Promise<void> => {
   const { id } = req.params;
   const purge = String(req.query.purge || '').toLowerCase() === 'true';
@@ -480,14 +495,20 @@ export const listUsers = async (_req: Request, res: Response): Promise<void> => 
         displayName: u.displayName,
         role: u.role,
         level: u.level,
+        team: u.team ?? null,
+        isTester: u.isTester,
         preferredNode: u.preferredNode,
         assignedNode: u.assignedNode,
         createdAt: u.createdAt,
         updatedAt: u.updatedAt,
         instancesCount: u._count.instances,
         solvedCount: u._count.submissions,
+        teamWinsCount: totals?.teamWinsCount ?? 0,
         submissionPoints: totals?.submissionPoints ?? 0,
+        teamPoints: totals?.teamPoints ?? 0,
         adjustmentPoints: totals?.adjustmentPoints ?? 0,
+        historicalPoints: totals?.historicalPoints ?? 0,
+        convertedPoints: totals?.convertedPoints ?? 0,
         totalPoints: totals?.totalPoints ?? 0,
       };
     });
@@ -499,77 +520,22 @@ export const listUsers = async (_req: Request, res: Response): Promise<void> => 
   }
 };
 
-export const createUser = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { username, email, displayName, role, level, preferredNode } = req.body;
-    if (!username || !email || !displayName) {
-      res.status(400).json({ error: 'Username, email and display name are required' });
-      return;
-    }
-
-    let resolvedLevel = 'Easy';
-    if (level !== undefined && String(level).trim() !== '') {
-      const normalized = normalizeDifficulty(level);
-      if (!normalized) {
-        res.status(400).json({
-          error: 'User level must be one of: Easy, Medium, Hard, Expert, Legendary',
-        });
-        return;
-      }
-      resolvedLevel = normalized;
-    }
-
-    const trimmedUsername = String(username).trim();
-    const trimmedEmail = String(email).trim().toLowerCase();
-    const trimmedDisplayName = String(displayName).trim();
-    const safePreferred = sanitizePreferredNode(preferredNode) || 'AUTO';
-
-    const existing = await prisma.user.findFirst({
-      where: {
-        OR: [{ username: trimmedUsername }, { email: trimmedEmail }],
-      },
-    });
-
-    if (existing) {
-      res.status(409).json({ error: 'Username or email already exists' });
-      return;
-    }
-
-    const newUser = await prisma.user.create({
-      data: {
-        username: trimmedUsername,
-        email: trimmedEmail,
-        displayName: trimmedDisplayName,
-        role: role === 'ADMIN' ? Role.ADMIN : Role.USER,
-        level: resolvedLevel,
-        preferredNode: safePreferred,
-      },
-    });
-
-    const placement = await nodePlacementService
-      .evaluateAndAssignUserNode(newUser.id)
-      .catch(() => null);
-
-    res.status(201).json({
-      ...newUser,
-      assignedNode: placement?.recommendedNode ?? newUser.assignedNode,
-    });
-  } catch (err) {
-    console.error('[AdminController] createUser error:', err);
-    res.status(500).json({ error: 'Failed to create user' });
-  }
-};
-
 export const updateUser = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { username, email, displayName, role, level, preferredNode } = req.body;
+    const { username, email, displayName, role, level, preferredNode, team } = req.body;
 
     const existing = await prisma.user.findUnique({ where: { id } });
     if (!existing) {
       res.status(404).json({ error: 'User not found' });
       return;
     }
+
+    if (team !== undefined && !isValidTeamInput(team)) {
+      res.status(400).json({ error: 'User team must be RED, PURPLE, BLUE, or null' });
+      return;
+    }
+    const resolvedTeam = team !== undefined ? normalizeTeamType(team) : undefined;
 
     let resolvedLevel: string | undefined;
     if (level !== undefined) {
@@ -612,6 +578,7 @@ export const updateUser = async (req: Request, res: Response): Promise<void> => 
         ...(trimmedDisplayName ? { displayName: trimmedDisplayName } : {}),
         ...(role !== undefined ? { role: role === 'ADMIN' ? Role.ADMIN : Role.USER } : {}),
         ...(resolvedLevel !== undefined ? { level: resolvedLevel } : {}),
+        ...(resolvedTeam !== undefined ? { team: resolvedTeam } : {}),
         ...(safePreferred !== undefined ? { preferredNode: safePreferred } : {}),
       },
     });
@@ -727,6 +694,7 @@ export const listAdminChallenges = async (_req: Request, res: Response): Promise
       difficulty: c.difficulty,
       points: c.points,
       isEnabled: c.isEnabled,
+      targetTeam: c.targetTeam ?? null,
       runtimeType: c.runtimeType,
       proxmoxNode: c.proxmoxNode,
       templateNode: c.templateNode,
@@ -768,6 +736,7 @@ export const createChallenge = async (req: Request, res: Response): Promise<void
       difficulty,
       points,
       isEnabled,
+      targetTeam,
       runtimeType,
       proxmoxNode,
       templateNode,
@@ -851,6 +820,11 @@ export const createChallenge = async (req: Request, res: Response): Promise<void
     }
 
     const parsedIsEnabled = parseBooleanFlag(isEnabled);
+    if (targetTeam !== undefined && !isValidTeamInput(targetTeam)) {
+      res.status(400).json({ error: 'targetTeam must be RED, PURPLE, BLUE, or null' });
+      return;
+    }
+    const resolvedTargetTeam = targetTeam !== undefined ? normalizeTeamType(targetTeam) : null;
 
     const trimmedName = String(name).trim();
     const computedSlug = slug
@@ -878,6 +852,7 @@ export const createChallenge = async (req: Request, res: Response): Promise<void
             ? Math.max(0, parseInt(points, 10))
             : 500,
         isEnabled: parsedIsEnabled ?? true,
+        targetTeam: resolvedTargetTeam,
         runtimeType: runtimeType ? String(runtimeType).trim() : 'PROXMOX_CT',
         proxmoxNode: proxmoxNode ? String(proxmoxNode).trim() : 'AUTO',
         templateNode: templateNode ? String(templateNode).trim() : null,
@@ -931,6 +906,7 @@ export const updateChallenge = async (req: Request, res: Response): Promise<void
       difficulty,
       points,
       isEnabled,
+      targetTeam,
       runtimeType,
       proxmoxNode,
       templateNode,
@@ -1036,6 +1012,11 @@ export const updateChallenge = async (req: Request, res: Response): Promise<void
     }
 
     const parsedIsEnabled = parseBooleanFlag(isEnabled);
+    if (targetTeam !== undefined && !isValidTeamInput(targetTeam)) {
+      res.status(400).json({ error: 'targetTeam must be RED, PURPLE, BLUE, or null' });
+      return;
+    }
+    const resolvedTargetTeam = targetTeam !== undefined ? normalizeTeamType(targetTeam) : undefined;
 
     const trimmedSlug = slug
       ? String(slug).trim().toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '')
@@ -1061,6 +1042,7 @@ export const updateChallenge = async (req: Request, res: Response): Promise<void
           ? { points: Math.max(0, parseInt(points, 10)) }
           : {}),
         ...(parsedIsEnabled !== undefined ? { isEnabled: parsedIsEnabled } : {}),
+        ...(resolvedTargetTeam !== undefined ? { targetTeam: resolvedTargetTeam } : {}),
         ...(runtimeType !== undefined ? { runtimeType: String(runtimeType).trim() } : {}),
         ...(proxmoxNode !== undefined ? { proxmoxNode: String(proxmoxNode).trim() } : {}),
         ...(templateNode !== undefined ? { templateNode: templateNode ? String(templateNode).trim() : null } : {}),
@@ -1330,6 +1312,7 @@ export const restoreChallengesCsv = async (req: Request, res: Response): Promise
             difficulty: row.difficulty,
             points: row.points,
             isEnabled: row.isEnabled,
+            targetTeam: row.targetTeam,
             runtimeType: row.runtimeType,
             proxmoxNode: row.proxmoxNode,
             templateNode: row.templateNode,
@@ -1363,6 +1346,7 @@ export const restoreChallengesCsv = async (req: Request, res: Response): Promise
             difficulty: row.difficulty,
             points: row.points,
             isEnabled: row.isEnabled,
+            targetTeam: row.targetTeam,
             runtimeType: row.runtimeType,
             proxmoxNode: row.proxmoxNode,
             templateNode: row.templateNode,

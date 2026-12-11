@@ -1,4 +1,6 @@
+import { TeamType } from '@prisma/client';
 import { getDifficultyRank, normalizeDifficulty } from './difficulty';
+import { normalizeTeamType } from './teams';
 import {
   ChallengeLink,
   normalizeChallengeLinksFromDb,
@@ -20,6 +22,7 @@ export const CHALLENGE_CSV_HEADERS = [
   'difficulty',
   'points',
   'isEnabled',
+  'targetTeam',
   'runtimeType',
   'proxmoxNode',
   'templateNode',
@@ -52,6 +55,7 @@ export interface ChallengeBackupRecord {
   difficulty: string;
   points: number;
   isEnabled: boolean;
+  targetTeam?: TeamType | string | null;
   runtimeType: string;
   proxmoxNode: string;
   templateNode: string | null;
@@ -84,6 +88,7 @@ export interface ParsedChallengeRow {
   difficulty: string;
   points: number;
   isEnabled: boolean;
+  targetTeam: TeamType | null;
   runtimeType: 'PROXMOX_CT' | 'PROXMOX_VM' | 'DOCKER';
   proxmoxNode: string;
   templateNode: string | null;
@@ -148,6 +153,7 @@ export function serializeChallengesToCsv(challenges: ChallengeBackupRecord[]): s
       ch.difficulty,
       ch.points,
       ch.isEnabled,
+      ch.targetTeam ?? '',
       ch.runtimeType,
       ch.proxmoxNode,
       ch.templateNode ?? '',
@@ -458,6 +464,7 @@ export function parseChallengesCsv(rawText: string): CsvParseResult {
       difficulty,
       points: points!,
       isEnabled: isEnabled!,
+      targetTeam: normalizeTeamType(getCell(rawRow, 'targetTeam')),
       runtimeType: rawRuntime as 'PROXMOX_CT' | 'PROXMOX_VM' | 'DOCKER',
       proxmoxNode,
       templateNode,

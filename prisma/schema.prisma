@@ -33,6 +33,44 @@ enum ChallengeAccessStatus {
   BLOCKED
 }
 
+enum TeamType {
+  RED
+  PURPLE
+  BLUE
+}
+
+enum TeamVerdictStatus {
+  PENDING
+  WON
+  LOST
+}
+
+enum NotificationTargetType {
+  ALL
+  LEVEL
+  CHALLENGE
+  TEAM
+}
+
+enum NotificationSeverity {
+  INFO
+  SUCCESS
+  WARNING
+  URGENT
+}
+
+enum ReportCategory {
+  VIOLATION
+  BUG
+}
+
+enum ReportStatus {
+  OPEN
+  REVIEWING
+  RESOLVED
+  DISMISSED
+}
+
 model User {
   id            String       @id @default(uuid())
   username      String       @unique
@@ -42,6 +80,9 @@ model User {
   level         String       @default("Easy") // Easy, Medium, Hard, Expert, Legendary
   preferredNode String       @default("AUTO") // AUTO, pms1, pms2, pms3
   assignedNode  String?      // Pre-determined optimal Proxmox node for this user
+  team            TeamType?    // RED, PURPLE, BLUE, or null (unassigned)
+  isTester        Boolean      @default(false) // Member of AD CN=CTFTester group
+  convertedPoints Int          @default(0)
   createdAt     DateTime     @default(now())
   updatedAt     DateTime     @updatedAt
   instances            Instance[]
@@ -49,8 +90,15 @@ model User {
   sessions             Session[]
   verificationRequests VerificationRequest[]
   pointAdjustments     PointAdjustment[]
+  pointConversions     PointConversion[]
   challengeAccesses    ChallengeUserAccess[]
+  teamProjects         TeamChallengeProject[]
+  teamPointAwards      TeamPointAward[]
+  notificationReads    NotificationRead[]
+  bugReports           BugReport[]
 
+  @@index([team])
+  @@index([isTester])
   @@map("users")
 }
 
@@ -77,6 +125,7 @@ model Challenge {
   difficulty     String       @default("Medium")
   points         Int          @default(500)
   isEnabled      Boolean      @default(true)
+  targetTeam     TeamType?    // Optional team scope: RED, PURPLE, BLUE (null = all)
   
   // Runtime & Orchestration
   runtimeType    String       @default("PROXMOX_CT") // PROXMOX_CT, PROXMOX_VM, DOCKER
@@ -107,6 +156,9 @@ model Challenge {
   submissions          Submission[]
   verificationRequests VerificationRequest[]
   userAccesses         ChallengeUserAccess[]
+  teamProjects         TeamChallengeProject[]
+  notifications        Notification[]
+  bugReports           BugReport[]
 
   @@map("challenges")
 }
@@ -182,6 +234,20 @@ model PointAdjustment {
   @@map("point_adjustments")
 }
 
+model PointConversion {
+  id              String   @id @default(uuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  settlementDate  String
+  pointsConverted Int
+  copperAwarded   Float
+  createdAt       DateTime @default(now())
+
+  @@unique([userId, settlementDate])
+  @@index([userId, createdAt])
+  @@map("point_conversions")
+}
+
 model VerificationRequest {
   id            String       @id @default(uuid())
   userId        String
@@ -221,4 +287,127 @@ model ChallengeUserAccess {
   @@unique([userId, challengeId])
   @@index([status, blockedAt])
   @@map("challenge_user_access")
+}
+
+model TeamChallengeProject {
+  id                   String            @id @default(uuid())
+  team                 TeamType
+  title                String
+  description          String?
+  challengeId          String?
+  challenge            Challenge?        @relation(fields: [challengeId], references: [id], onDelete: SetNull)
+  uploadedById         String
+  uploadedBy           User              @relation(fields: [uploadedById], references: [id], onDelete: Cascade)
+  pdfFileName          String
+  pdfMimeType          String            @default("application/pdf")
+  pdfSizeBytes         Int
+  pdfData              Bytes
+  status               TeamVerdictStatus @default(PENDING)
+  totalPointsAwarded   Int               @default(0)
+  pointsPerMember      Int               @default(0)
+  memberCountAtVerdict Int               @default(0)
+  adminNotes           String?
+  reviewedById         String?
+  reviewedAt           DateTime?
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+  awards               TeamPointAward[]
+
+  @@index([team, status])
+  @@index([status, createdAt])
+  @@map("team_challenge_projects")
+}
+
+model TeamPointAward {
+  id          String               @id @default(uuid())
+  projectId   String
+  project     TeamChallengeProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId      String
+  user        User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  team        TeamType
+  challengeId String?
+  points      Int
+  note        String?
+  awardedById String?
+  createdAt   DateTime             @default(now())
+
+  @@unique([projectId, userId])
+  @@index([userId, createdAt])
+  @@index([team, createdAt])
+  @@map("team_point_awards")
+}
+
+model SystemSetting {
+  id                   String    @id @default("default")
+  maintenanceEnabled   Boolean   @default(false)
+  maintenanceMessage   String?
+  maintenanceUpdatedBy String?
+  maintenanceUpdatedAt DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  @@map("system_settings")
+}
+
+model Notification {
+  id                String                 @id @default(uuid())
+  title             String
+  message           String
+  severity          NotificationSeverity   @default(INFO)
+  targetType        NotificationTargetType @default(ALL)
+  targetLevel       String?
+  targetChallengeId String?
+  targetChallenge   Challenge?             @relation(fields: [targetChallengeId], references: [id], onDelete: SetNull)
+  targetTeam        TeamType?
+  isActive          Boolean                @default(true)
+  expiresAt         DateTime?
+  createdById       String
+  createdByName     String
+  createdAt         DateTime               @default(now())
+  updatedAt         DateTime               @updatedAt
+  reads             NotificationRead[]
+
+  @@index([isActive, createdAt])
+  @@index([targetType, targetTeam, targetLevel])
+  @@map("notifications")
+}
+
+model NotificationRead {
+  id             String       @id @default(uuid())
+  notificationId String
+  notification   Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  readAt         DateTime     @default(now())
+
+  @@unique([notificationId, userId])
+  @@index([userId])
+  @@map("notification_reads")
+}
+
+model BugReport {
+  id             String         @id @default(uuid())
+  userId         String
+  user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  category       ReportCategory @default(BUG)
+  title          String
+  description    String
+  challengeId    String?
+  challenge      Challenge?     @relation(fields: [challengeId], references: [id], onDelete: SetNull)
+  pageContext    String?
+  pdfFileName    String?
+  pdfMimeType    String?
+  pdfSizeBytes   Int?
+  pdfData        Bytes?
+  status         ReportStatus   @default(OPEN)
+  adminReply     String?
+  reviewedById   String?
+  reviewedByName String?
+  reviewedAt     DateTime?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+  @@map("bug_reports")
 }
