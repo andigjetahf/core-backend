@@ -22,6 +22,7 @@ export const config = {
   jwtSharedSecret: getEnv('JWT_SHARED_SECRET'),
   databaseUrl: getEnv('DATABASE_URL'),
   vm5DockerHost: getEnv('VM5_DOCKER_HOST', 'tcp://192.168.200.15:2375'),
+  allowDirectDockerFallback: process.env.ALLOW_DIRECT_DOCKER_FALLBACK === 'true',
   challengeHostUrl: getEnv('CHALLENGE_HOST_URL', 'http://192.168.200.15:5050'),
   challengeHostSecret: process.env.CHALLENGE_HOST_SECRET?.trim() || '',
   bankServiceUrl: getEnv('BANK_SERVICE_URL', 'http://192.168.200.17:5060').replace(/\/+$/, ''),

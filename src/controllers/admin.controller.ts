@@ -29,11 +29,8 @@ import {
   awardSubmissionAtomic,
   getChallengeAccessAndEffectivePoints,
 } from '../services/verification.service';
-import {
-  exportChallengesCsvAndSnapshot,
-  listServerSnapshots,
-  readServerSnapshot,
-} from '../services/challenge-backup.service';
+import { exportChallengesCsvAndSnapshot, listServerSnapshots, readServerSnapshot } from '../services/challenge-backup.service';
+import { siaSyncService } from '../services/sia-sync.service';
 import { auditLog } from '../lib/audit-log';
 
 const VALID_PREFERRED_NODES = new Set(['AUTO', 'pms1', 'pms2', 'pms3']);
@@ -410,6 +407,7 @@ export const killInstance = async (req: Request, res: Response): Promise<void> =
       await prisma.instance.delete({
         where: { id },
       });
+      labProxyService.invalidateCache();
       res.status(200).json({ success: true, message: 'History record deleted' });
       return;
     }
@@ -426,6 +424,7 @@ export const killInstance = async (req: Request, res: Response): Promise<void> =
         containerId: null,
       },
     });
+    labProxyService.invalidateCache();
 
     res.status(200).json({
       success: true,
@@ -655,6 +654,10 @@ export const deleteUser = async (req: Request, res: Response): Promise<void> => 
     }
 
     await prisma.user.delete({ where: { id } });
+    if (user.instances.length > 0) {
+      labProxyService.invalidateCache();
+    }
+    siaSyncService.notifyUserDeleted(id);
 
     res.status(200).json({ success: true, message: 'User deleted successfully' });
   } catch (err) {
@@ -682,7 +685,7 @@ export const listAdminChallenges = async (_req: Request, res: Response): Promise
       if (catCmp !== 0) return catCmp;
       const rankDiff = getDifficultyRank(a.difficulty) - getDifficultyRank(b.difficulty);
       if (rankDiff !== 0) return rankDiff;
-      return a.name.localeCompare(b.name);
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
     });
 
     const enriched = sortedChallenges.map((c) => ({
@@ -1077,6 +1080,10 @@ export const updateChallenge = async (req: Request, res: Response): Promise<void
       isEnabled: updated.isEnabled,
     });
 
+    if (updated.slug !== existing.slug || updated.name !== existing.name) {
+      siaSyncService.notifyChallengeUpdated(existing.slug, updated.slug, updated.name);
+    }
+
     res.status(200).json({
       ...updated,
       links: normalizeChallengeLinksFromDb(updated.links),
@@ -1121,6 +1128,10 @@ export const deleteChallenge = async (req: Request, res: Response): Promise<void
     }
 
     await prisma.challenge.delete({ where: { id } });
+    if (challenge.instances.length > 0) {
+      labProxyService.invalidateCache();
+    }
+    siaSyncService.notifyChallengeDeleted(challenge.slug);
 
     auditLog('ADMIN_CHALLENGE_DELETED', {
       adminId: req.user?.id,
@@ -1291,6 +1302,9 @@ export const restoreChallengesCsv = async (req: Request, res: Response): Promise
       await prisma.challenge.deleteMany({
         where: { id: { in: deleteIds } },
       });
+
+      labProxyService.invalidateCache();
+      siaSyncService.notifyChallengesDeleted(toDelete.map((d) => d.slug));
     }
 
     const remainingIds = new Set(
@@ -1370,6 +1384,13 @@ export const restoreChallengesCsv = async (req: Request, res: Response): Promise
         });
       }
     });
+
+    for (const row of toUpdate) {
+      const prev = existingBySlug.get(row.slug);
+      if (prev && prev.name !== row.name) {
+        siaSyncService.notifyChallengeUpdated(row.slug, row.slug, row.name);
+      }
+    }
 
     res.status(200).json({
       success: true,

@@ -241,6 +241,28 @@ function getNestedValue(obj: any, dotPath: string): unknown {
   return cur;
 }
 
+const JUICE_SHOP_KEY_ALIASES: Record<string, string[]> = {
+  scoreboardchallenge: ['scoreboardchallenge', 'score board'],
+  localxsschallenge: ['localxsschallenge', 'dom xss'],
+  xssbonuschallenge: ['xssbonuschallenge', 'bonus payload'],
+  privacypolicychallenge: ['privacypolicychallenge', 'privacy policy'],
+  errorhandlingchallenge: ['errorhandlingchallenge', 'error handling'],
+  confidentialdocumentchallenge: ['confidentialdocumentchallenge', 'confidential document'],
+  zerostarschallenge: ['zerostarschallenge', 'zero stars'],
+  repetitiveregistrationchallenge: ['repetitiveregistrationchallenge', 'repetitive registration'],
+  redirectcryptocurrencychallenge: [
+    'redirectcryptocurrencychallenge',
+    'redirectallowlistchallenge',
+    'outdated allowlist',
+  ],
+  redirectallowlistchallenge: [
+    'redirectallowlistchallenge',
+    'redirectcryptocurrencychallenge',
+    'outdated allowlist',
+  ],
+  bullychatbotchallenge: ['bullychatbotchallenge', 'bully chatbot'],
+};
+
 export function evaluateHttpCheckResult(params: {
   statusCode: number;
   bodyText: string;
@@ -264,10 +286,11 @@ export function evaluateHttpCheckResult(params: {
       const solvedItems = list.filter((c: any) => c && c.solved === true);
       if (cfg.juiceShopChallengeKey) {
         const keyLower = cfg.juiceShopChallengeKey.trim().toLowerCase();
+        const acceptedSet = new Set(JUICE_SHOP_KEY_ALIASES[keyLower] || [keyLower]);
         const hit = solvedItems.find(
           (c: any) =>
-            String(c.key || '').toLowerCase() === keyLower ||
-            String(c.name || '').toLowerCase() === keyLower
+            acceptedSet.has(String(c.key || '').trim().toLowerCase()) ||
+            acceptedSet.has(String(c.name || '').trim().toLowerCase())
         );
         if (hit) {
           return {

@@ -17,6 +17,7 @@ import teamRoutes from './routes/team.routes';
 import systemRoutes from './routes/system.routes';
 import notificationRoutes from './routes/notification.routes';
 import reportRoutes from './routes/report.routes';
+import { JUICE_SHOP_STARTER_CHALLENGES } from './lib/juice-shop-starter';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -31,9 +32,17 @@ app.use(
   }),
 );
 
-// Body parsers (64mb supports base64 PDFs & full platform JSON restore payloads)
-app.use(express.json({ limit: '64mb' }));
-app.use(express.urlencoded({ extended: true }));
+// Body parsers: 2mb globally; 64mb only for PDF uploads & full platform JSON restore
+const defaultJsonParser = express.json({ limit: '2mb' });
+const largeJsonParser = express.json({ limit: '64mb' });
+const LARGE_JSON_PATHS = new Set(['/api/admin/restore', '/api/teams/projects', '/api/reports']);
+
+app.use((req, res, next) => {
+  const normalizedPath = req.path.length > 1 ? req.path.replace(/\/+$/, '') : req.path;
+  const parser = LARGE_JSON_PATHS.has(normalizedPath) ? largeJsonParser : defaultJsonParser;
+  parser(req, res, next);
+});
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
 // Health check (no auth)
 app.get('/health', (_req, res) => {
@@ -67,25 +76,51 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
 
 async function seedDatabase(): Promise<void> {
   try {
-    await prisma.challenge.upsert({
+    // Ensure legacy unconfigured generic placeholder does not block or confuse beginners
+    const legacyGeneric = await prisma.challenge.findUnique({
       where: { slug: 'juice-shop' },
-      create: {
-        slug: 'juice-shop',
-        name: 'OWASP Juice Shop',
-        description:
-          'OWASP Juice Shop is probably the most modern and sophisticated insecure web application. ' +
-          'It can be used in security trainings, awareness demos, CTFs and as a guinea pig for security tools. ' +
-          'It encompasses vulnerabilities from the entire OWASP Top Ten along with many other security flaws found in real-world applications.',
-        category: 'Web Security',
-        difficulty: 'Medium',
-        points: 500,
-        runtimeType: 'DOCKER',
-        dockerImage: 'bkimminich/juice-shop:v16.0.0',
-        internalPort: 3000,
-      },
-      update: {},
+      select: { id: true, verificationType: true, flag: true, points: true, isEnabled: true },
     });
-    console.log('[Seed] Juice Shop challenge seeded successfully.');
+    if (
+      legacyGeneric &&
+      legacyGeneric.isEnabled &&
+      legacyGeneric.verificationType === 'FLAG' &&
+      !legacyGeneric.flag &&
+      legacyGeneric.points === 500
+    ) {
+      await prisma.challenge.update({
+        where: { id: legacyGeneric.id },
+        data: { isEnabled: false },
+      });
+    }
+
+    for (const ch of JUICE_SHOP_STARTER_CHALLENGES) {
+      await prisma.challenge.upsert({
+        where: { slug: ch.slug },
+        create: {
+          slug: ch.slug,
+          name: ch.name,
+          description: ch.description,
+          category: ch.category,
+          difficulty: ch.difficulty,
+          points: ch.points,
+          isEnabled: true,
+          runtimeType: ch.runtimeType,
+          proxmoxNode: ch.proxmoxNode,
+          connectionType: ch.connectionType,
+          dockerImage: ch.dockerImage,
+          internalPort: ch.internalPort,
+          cpuCores: ch.cpuCores,
+          ramMB: ch.ramMB,
+          diskGB: ch.diskGB,
+          verificationType: ch.verificationType,
+          autoCheckType: ch.autoCheckType,
+          autoCheckConfig: ch.autoCheckConfig,
+        },
+        update: {},
+      });
+    }
+    console.log(`[Seed] ${JUICE_SHOP_STARTER_CHALLENGES.length} OWASP Juice Shop starter challenges seeded successfully.`);
   } catch (err) {
     console.error('[Seed] Failed to seed database:', err);
   }

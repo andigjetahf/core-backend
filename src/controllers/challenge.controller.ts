@@ -101,7 +101,7 @@ export const listChallenges = async (req: Request, res: Response): Promise<void>
         if (catCmp !== 0) return catCmp;
         const rankDiff = getDifficultyRank(a.difficulty) - getDifficultyRank(b.difficulty);
         if (rankDiff !== 0) return rankDiff;
-        return a.name.localeCompare(b.name);
+        return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
       })
       .map((ch) => {
         const sub = submissionByChallenge.get(ch.id);

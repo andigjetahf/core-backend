@@ -22,6 +22,18 @@ type TargetLookupResult =
   | { ok: true; target: UpstreamTarget }
   | { ok: false; statusCode: number; title: string; message: string };
 
+interface CachedActiveInstance {
+  id: string;
+  status: InstanceStatus;
+  ipAddress: string | null;
+  remoteNodeIp: string;
+  internalPort: number;
+  username: string;
+  connectionType: string;
+}
+
+const LAB_TARGET_CACHE_TTL_MS = 2500;
+
 export function sanitizeSubdomainLabel(input: string): string {
   return (
     input
@@ -85,6 +97,18 @@ function sendHtmlStatus(
 
 class LabProxyService {
   private readonly readinessProbeToken = randomBytes(24).toString('hex');
+  private cacheGeneration = 0;
+  private activeTargetsCache: {
+    bySlug: Map<string, CachedActiveInstance>;
+    expiresAt: number;
+  } | null = null;
+  private inFlightSnapshot: Promise<Map<string, CachedActiveInstance>> | null = null;
+
+  invalidateCache(): void {
+    this.cacheGeneration += 1;
+    this.activeTargetsCache = null;
+    this.inFlightSnapshot = null;
+  }
 
   getReadinessProbeToken(): string {
     return this.readinessProbeToken;
@@ -154,24 +178,75 @@ class LabProxyService {
     } as T;
   }
 
+  private async loadActiveTargetsMap(forceFresh = false): Promise<Map<string, CachedActiveInstance>> {
+    const now = Date.now();
+    if (!forceFresh && this.activeTargetsCache && now < this.activeTargetsCache.expiresAt) {
+      return this.activeTargetsCache.bySlug;
+    }
+    if (!forceFresh && this.inFlightSnapshot) {
+      return this.inFlightSnapshot;
+    }
+
+    const startGeneration = this.cacheGeneration;
+    const queryPromise = prisma.instance
+      .findMany({
+        where: {
+          status: { in: [InstanceStatus.RUNNING, InstanceStatus.PROVISIONING] },
+        },
+        select: {
+          id: true,
+          status: true,
+          ipAddress: true,
+          remoteNodeIp: true,
+          internalPort: true,
+          user: { select: { username: true } },
+          challenge: { select: { connectionType: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      })
+      .then((activeInstances) => {
+        const bySlug = new Map<string, CachedActiveInstance>();
+        for (const inst of activeInstances) {
+          const username = inst.user?.username;
+          if (!username) continue;
+          const slug = sanitizeSubdomainLabel(username);
+          if (!bySlug.has(slug)) {
+            bySlug.set(slug, {
+              id: inst.id,
+              status: inst.status,
+              ipAddress: inst.ipAddress,
+              remoteNodeIp: inst.remoteNodeIp,
+              internalPort: inst.internalPort,
+              username,
+              connectionType: inst.challenge?.connectionType || 'HTTP',
+            });
+          }
+        }
+        if (this.cacheGeneration === startGeneration) {
+          this.activeTargetsCache = {
+            bySlug,
+            expiresAt: Date.now() + LAB_TARGET_CACHE_TTL_MS,
+          };
+        }
+        return bySlug;
+      });
+
+    if (forceFresh) {
+      return queryPromise;
+    }
+
+    this.inFlightSnapshot = queryPromise.finally(() => {
+      this.inFlightSnapshot = null;
+    });
+    return this.inFlightSnapshot;
+  }
+
   private async resolveActiveHttpTarget(
     usernameSlug: string,
     allowProvisioningWithIp = false
   ): Promise<TargetLookupResult> {
-    const activeInstances = await prisma.instance.findMany({
-      where: {
-        status: { in: [InstanceStatus.RUNNING, InstanceStatus.PROVISIONING] },
-      },
-      include: {
-        user: { select: { username: true } },
-        challenge: { select: { connectionType: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-
-    const matched = activeInstances.find(
-      (inst) => inst.user?.username && sanitizeSubdomainLabel(inst.user.username) === usernameSlug
-    );
+    const targetsBySlug = await this.loadActiveTargetsMap(allowProvisioningWithIp);
+    const matched = targetsBySlug.get(usernameSlug);
 
     if (!matched) {
       return {
@@ -191,7 +266,7 @@ class LabProxyService {
       };
     }
 
-    const connType = (matched.challenge?.connectionType || 'HTTP').toUpperCase();
+    const connType = (matched.connectionType || 'HTTP').toUpperCase();
     if (connType !== 'HTTP') {
       return {
         ok: false,
@@ -223,7 +298,7 @@ class LabProxyService {
         host: targetHost,
         port: targetPort,
         instanceId: matched.id,
-        username: matched.user.username,
+        username: matched.username,
       },
     };
   }

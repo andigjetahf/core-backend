@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { InstanceStatus } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { canUserAccessChallenge, getDifficultyRank } from '../lib/difficulty';
+import { normalizeChallengeLinksFromDb } from '../lib/challenge-links';
 
 export const listSiaUsersSnapshot = async (_req: Request, res: Response): Promise<void> => {
   try {
@@ -39,12 +40,14 @@ export const listPublicChallengesForSia = async (_req: Request, res: Response): 
         description: true,
         connectionType: true,
         verificationType: true,
+        links: true,
       },
     });
 
     res.status(200).json({
       challenges: challenges.map((ch) => ({
         ...ch,
+        links: normalizeChallengeLinksFromDb(ch.links),
         isSolved: false,
       })),
     });
@@ -86,6 +89,8 @@ export const getStudentContextForSia = async (req: Request, res: Response): Prom
               description: true,
               connectionType: true,
               verificationType: true,
+              links: true,
+              manualInstructions: true,
             },
           },
         },
@@ -103,6 +108,8 @@ export const getStudentContextForSia = async (req: Request, res: Response): Prom
           targetTeam: true,
           connectionType: true,
           verificationType: true,
+          links: true,
+          manualInstructions: true,
         },
       }),
       prisma.submission.findMany({
@@ -133,6 +140,9 @@ export const getStudentContextForSia = async (req: Request, res: Response): Prom
         description: ch.description,
         connectionType: ch.connectionType,
         verificationType: ch.verificationType,
+        links: normalizeChallengeLinksFromDb(ch.links),
+        manualInstructions:
+          ch.verificationType === 'MANUAL' ? ch.manualInstructions ?? null : null,
         isSolved: solvedSet.has(ch.id),
       }));
 
@@ -154,6 +164,11 @@ export const getStudentContextForSia = async (req: Request, res: Response): Prom
             description: activeInstance.challenge.description,
             connectionType: activeInstance.challenge.connectionType,
             verificationType: activeInstance.challenge.verificationType,
+            links: normalizeChallengeLinksFromDb(activeInstance.challenge.links),
+            manualInstructions:
+              activeInstance.challenge.verificationType === 'MANUAL'
+                ? activeInstance.challenge.manualInstructions ?? null
+                : null,
           }
         : null,
       accessibleChallenges,

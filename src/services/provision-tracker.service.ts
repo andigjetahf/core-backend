@@ -257,6 +257,7 @@ class ProvisionTrackerService {
                     },
                   })
                   .catch(() => null);
+                labProxyService.invalidateCache();
                 return;
               }
 
@@ -300,6 +301,7 @@ class ProvisionTrackerService {
               expiresAt: freshExpiresAt,
             },
           });
+          labProxyService.invalidateCache();
         } catch (err: any) {
           console.error(
             `[ProvisionTracker] Step 6 verification error for instance ${instance.id}:`,
@@ -356,6 +358,7 @@ class ProvisionTrackerService {
           },
         })
         .catch(() => null);
+      labProxyService.invalidateCache();
       return;
     }
 
@@ -420,7 +423,7 @@ class ProvisionTrackerService {
           const isCancelled = job.status === 'CANCELLED';
           const errorReason = job.error || 'Provisioning cancelled or failed on Proxmox';
           console.warn(`[ProvisionTracker] Instance ${instance.id} ${job.status.toLowerCase()}: ${errorReason}`);
-          return prisma.instance.update({
+          const cancelledInst = await prisma.instance.update({
             where: { id: instance.id },
             data: {
               status: isCancelled ? InstanceStatus.STOPPED : InstanceStatus.FAILED,
@@ -433,6 +436,8 @@ class ProvisionTrackerService {
             },
             include: { challenge: { select: INSTANCE_CHALLENGE_SELECT } },
           });
+          labProxyService.invalidateCache();
+          return cancelledInst;
         }
       }
     }

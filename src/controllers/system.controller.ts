@@ -172,6 +172,28 @@ export const listTesterUsers = async (_req: Request, res: Response): Promise<voi
       }
     }
 
+    const adUserSet = new Set(adResult.testers.map((t) => t.username.toLowerCase()));
+    const adIdSet = new Set(adResult.testers.map((t) => t.id));
+    if (adResult.adReachable) {
+      const currentDbTesters = await prisma.user.findMany({
+        where: { isTester: true },
+        select: { id: true, username: true },
+      });
+      const revoked = currentDbTesters.filter(
+        (u) => !adIdSet.has(u.id) && !adUserSet.has(u.username.toLowerCase())
+      );
+      if (revoked.length > 0) {
+        await prisma.user.updateMany({
+          where: { id: { in: revoked.map((u) => u.id) } },
+          data: { isTester: false },
+        });
+        auditLog('AD_TESTER_REVOKED', {
+          revokedCount: revoked.length,
+          revokedUsernames: revoked.map((u) => u.username),
+        });
+      }
+    }
+
     const [dbTesters, pointsMap] = await Promise.all([
       prisma.user.findMany({
         where: { isTester: true },
@@ -188,7 +210,6 @@ export const listTesterUsers = async (_req: Request, res: Response): Promise<voi
       getAllUsersPointsMap(),
     ]);
 
-    const adUserSet = new Set(adResult.testers.map((t) => t.username.toLowerCase()));
     const enriched = dbTesters.map((u) => {
       const totals = pointsMap.get(u.id);
       return {

@@ -282,7 +282,7 @@ export class ChallengeHostService {
       });
     } catch (err: any) {
       const isPureDocker = !challenge.runtimeType || challenge.runtimeType === 'DOCKER';
-      if (isPureDocker && challenge.dockerImage) {
+      if (config.allowDirectDockerFallback && isPureDocker && challenge.dockerImage) {
         console.warn(
           `[ChallengeHostService] ChallengeHoste unavailable for DOCKER runtime (${err?.message}). Falling back to direct VM5 Docker socket...`
         );
@@ -335,7 +335,7 @@ export class ChallengeHostService {
       console.warn(
         `[ChallengeHostService] Deprovision call to ChallengeHoste failed: ${err?.message}`
       );
-      if (params.containerId && !params.vmid) {
+      if (config.allowDirectDockerFallback && params.containerId && !params.vmid) {
         try {
           await dockerService.destroyInstance(params.containerId);
         } catch {
@@ -361,7 +361,7 @@ export class ChallengeHostService {
         }
       );
     } catch (err: any) {
-      if (err?.response?.status === 404 || !err?.response) {
+      if (config.allowDirectDockerFallback && (err?.response?.status === 404 || !err?.response)) {
         return dockerService.execCommand(containerId, command, timeoutMs);
       }
       throw err;

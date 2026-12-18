@@ -530,6 +530,7 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
       ]);
 
       setLabSessionCookie(req, res);
+      labProxyService.invalidateCache();
       auditLog('INSTANCE_STARTED', {
         userId: req.user.id,
         username: req.user.username,
@@ -618,6 +619,7 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
     ]);
 
     setLabSessionCookie(req, res);
+    labProxyService.invalidateCache();
     auditLog('INSTANCE_STARTED', {
       userId: req.user.id,
       username: req.user.username,
@@ -708,6 +710,7 @@ export const stopMyInstance = async (req: Request, res: Response): Promise<void>
           },
         })
         .catch(() => null);
+      labProxyService.invalidateCache();
     }
 
     auditLog('INSTANCE_STOPPED', {

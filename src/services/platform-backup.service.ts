@@ -16,6 +16,7 @@ import {
 import { config } from '../config';
 import { prisma } from '../lib/prisma';
 import { deprovisionTrackedInstance } from '../lib/deprovision';
+import { labProxyService } from './lab-proxy.service';
 
 const BACKUP_DIR = process.env.CHALLENGE_BACKUP_DIR || path.resolve(process.cwd(), 'backups');
 const MAX_PLATFORM_SNAPSHOTS = 20;
@@ -1193,6 +1194,8 @@ export async function restoreFullPlatform(opts: {
     },
     { timeout: 60_000 }
   );
+
+  labProxyService.invalidateCache();
 
   let bankResult: { restored: boolean; error: string | null; counts?: Record<string, number> } = {
     restored: false,

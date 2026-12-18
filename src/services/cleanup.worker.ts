@@ -3,6 +3,7 @@ import { InstanceStatus } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { challengeHostService } from './challenge-host.service';
 import { provisionTracker } from './provision-tracker.service';
+import { labProxyService } from './lab-proxy.service';
 import { runPassiveAutoChecksForActiveInstances } from './verification.service';
 
 async function runCleanup(): Promise<void> {
@@ -92,6 +93,7 @@ async function runCleanup(): Promise<void> {
 
   const succeeded = results.filter((r) => r.status === 'fulfilled').length;
   const failed = results.filter((r) => r.status === 'rejected').length;
+  labProxyService.invalidateCache();
   console.log(`[CleanupWorker] Cleanup complete. Succeeded: ${succeeded}, Failed: ${failed}`);
 }
 

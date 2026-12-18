@@ -4,6 +4,7 @@ import { ChallengeAccessStatus, InstanceStatus, Prisma, ReviewStatus } from '@pr
 import { auditLog } from '../lib/audit-log';
 import { prisma } from '../lib/prisma';
 import { challengeHostService } from './challenge-host.service';
+import { labProxyService } from './lab-proxy.service';
 import { provisionTracker } from './provision-tracker.service';
 import { canUserAccessChallenge } from '../lib/difficulty';
 import { TEAM_LABELS_SQ } from '../lib/teams';
@@ -22,6 +23,25 @@ const AUTO_CHECK_SILENT_COOLDOWN_MS = 15_000;
 
 const flagAttemptTimestamps = new Map<string, number[]>();
 const autoCheckCooldownMap = new Map<string, number>();
+const PASSIVE_CHECK_BATCH_SIZE = 25;
+let passiveAutoChecksRunning = false;
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [uid, timestamps] of flagAttemptTimestamps.entries()) {
+    const kept = timestamps.filter((ts) => now - ts < RATE_WINDOW_MS);
+    if (kept.length === 0) {
+      flagAttemptTimestamps.delete(uid);
+    } else if (kept.length !== timestamps.length) {
+      flagAttemptTimestamps.set(uid, kept);
+    }
+  }
+  for (const [instId, ts] of autoCheckCooldownMap.entries()) {
+    if (now - ts >= AUTO_CHECK_SILENT_COOLDOWN_MS) {
+      autoCheckCooldownMap.delete(instId);
+    }
+  }
+}, RATE_WINDOW_MS).unref();
 
 export interface VerificationResultPayload {
   ok: boolean;
@@ -206,6 +226,8 @@ async function closeActiveInstancesOnChallengeCompletion(
           console.warn(`[VerificationService] Background deprovision warning for ${inst.id}:`, err?.message)
         );
     }
+
+    labProxyService.invalidateCache();
   } catch (err: any) {
     console.warn('[VerificationService] closeActiveInstancesOnChallengeCompletion warning:', err?.message);
   }
@@ -1175,23 +1197,41 @@ export async function submitManualVerificationForUser(params: {
 }
 
 export async function runPassiveAutoChecksForActiveInstances(): Promise<void> {
-  const activeAutoInstances = await prisma.instance.findMany({
-    where: {
-      status: InstanceStatus.RUNNING,
-      challenge: {
-        verificationType: 'AUTO_CHECK',
-        autoCheckType: 'HTTP_API',
-      },
-    },
-    include: {
-      challenge: true,
-    },
-    take: 25,
-  });
+  if (passiveAutoChecksRunning) {
+    return;
+  }
 
-  if (activeAutoInstances.length === 0) return;
+  passiveAutoChecksRunning = true;
+  try {
+    let cursorId: string | undefined;
 
-  await Promise.allSettled(
-    activeAutoInstances.map((inst) => runAutoCheckForInstance(inst, { silent: true }))
-  );
+    while (true) {
+      const batch = await prisma.instance.findMany({
+        where: {
+          status: InstanceStatus.RUNNING,
+          challenge: {
+            verificationType: 'AUTO_CHECK',
+            autoCheckType: 'HTTP_API',
+          },
+        },
+        include: {
+          challenge: true,
+        },
+        orderBy: { id: 'asc' },
+        take: PASSIVE_CHECK_BATCH_SIZE,
+        ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+      });
+
+      if (batch.length === 0) break;
+
+      await Promise.allSettled(
+        batch.map((inst) => runAutoCheckForInstance(inst, { silent: true }))
+      );
+
+      if (batch.length < PASSIVE_CHECK_BATCH_SIZE) break;
+      cursorId = batch[batch.length - 1].id;
+    }
+  } finally {
+    passiveAutoChecksRunning = false;
+  }
 }
