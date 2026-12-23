@@ -42,14 +42,15 @@ export function getDifficultyRank(val: unknown, fallbackRank = DIFFICULTY_RANK.E
 
 /**
  * Returns true if the user is allowed to see and launch a challenge of the given difficulty.
- * ADMIN users bypass level gating; regular users see challenges at or below their level.
+ * ADMIN users and CTFTester accounts bypass level gating; regular users see challenges at or below their level.
  */
 export function canUserAccessChallenge(
   userRole: string | undefined,
   userLevel: unknown,
   challengeDifficulty: unknown,
+  isTester: boolean = false,
 ): boolean {
-  if (userRole === 'ADMIN') return true;
+  if (userRole === 'ADMIN' || isTester) return true;
   const userRank = getDifficultyRank(userLevel, DIFFICULTY_RANK.Easy);
   const challengeRank = getDifficultyRank(challengeDifficulty, DIFFICULTY_RANK.Legendary);
   return challengeRank <= userRank;

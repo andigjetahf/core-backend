@@ -16,7 +16,13 @@ interface LabJwtPayload {
 }
 
 export type LabAccessResult =
-  | { ok: true; userId: string; username: string; role: 'USER' | 'ADMIN' }
+  | {
+      ok: true;
+      userId: string;
+      username: string;
+      role: 'USER' | 'ADMIN';
+      authSource: 'cookie' | 'bearer';
+    }
   | {
       ok: false;
       statusCode: 401 | 403;
@@ -208,9 +214,19 @@ export async function verifyLabProxyAccess(
   sanitizeLabel: (input: string) => string
 ): Promise<LabAccessResult> {
   const cookies = parseCookies(req.headers.cookie);
-  const token = extractBearerToken(req) || cookies[LAB_SESSION_COOKIE_NAME];
+  const cookieToken = cookies[LAB_SESSION_COOKIE_NAME];
+  const bearerToken = extractBearerToken(req);
 
-  if (!token) {
+  const candidates: Array<{ token: string; source: 'cookie' | 'bearer' }> = [];
+  // Prefer ctf_lab_session cookie so student labs using Authorization: Bearer (e.g. JWT challenges) pass through untouched
+  if (cookieToken) {
+    candidates.push({ token: cookieToken, source: 'cookie' });
+  }
+  if (bearerToken) {
+    candidates.push({ token: bearerToken, source: 'bearer' });
+  }
+
+  if (candidates.length === 0) {
     return {
       ok: false,
       statusCode: 401,
@@ -220,12 +236,37 @@ export async function verifyLabProxyAccess(
     };
   }
 
-  let payload: LabJwtPayload;
-  try {
-    payload = jwt.verify(token, config.jwtSharedSecret, {
-      issuer: 'ctf-auth-vm1',
-    }) as LabJwtPayload;
-  } catch {
+  let payload: (LabJwtPayload & { action?: string }) | null = null;
+  let authSource: 'cookie' | 'bearer' = candidates[0].source;
+  let hadValidClaims = false;
+
+  for (const candidate of candidates) {
+    try {
+      const verified = jwt.verify(candidate.token, config.jwtSharedSecret, {
+        issuer: 'ctf-auth-vm1',
+        algorithms: ['HS256'],
+      }) as LabJwtPayload & { action?: string };
+
+      payload = verified;
+      authSource = candidate.source;
+      if (
+        verified &&
+        !verified.action &&
+        typeof verified.id === 'string' &&
+        verified.id.trim() &&
+        typeof verified.username === 'string' &&
+        verified.username.trim() &&
+        (verified.role === 'USER' || verified.role === 'ADMIN')
+      ) {
+        hadValidClaims = true;
+        break;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  if (!payload) {
     return {
       ok: false,
       statusCode: 401,
@@ -235,14 +276,7 @@ export async function verifyLabProxyAccess(
     };
   }
 
-  if (
-    !payload ||
-    typeof payload.id !== 'string' ||
-    !payload.id.trim() ||
-    typeof payload.username !== 'string' ||
-    !payload.username.trim() ||
-    (payload.role !== 'USER' && payload.role !== 'ADMIN')
-  ) {
+  if (!hadValidClaims) {
     return {
       ok: false,
       statusCode: 401,
@@ -259,6 +293,7 @@ export async function verifyLabProxyAccess(
       userId: payload.id,
       username: payload.username,
       role: payload.role,
+      authSource,
     };
   }
 
@@ -273,6 +308,7 @@ export async function verifyLabProxyAccess(
         userId: payload.id,
         username: payload.username,
         role: 'ADMIN',
+        authSource,
       };
     }
   }

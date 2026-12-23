@@ -117,7 +117,8 @@ model Session {
 }
 
 model Challenge {
-  id             String       @id @default(uuid())
+  // Vala C: @db.VarChar(64) / @db.VarChar(512) të sinkronizuara 100% me db-schema/init.sql.
+  id             String       @id @default(uuid()) @db.VarChar(64)
   slug           String       @unique
   name           String
   description    String
@@ -144,7 +145,7 @@ model Challenge {
 
   // Verification & Scoring (FLAG, AUTO_CHECK, MANUAL)
   verificationType     String                @default("FLAG")
-  flag                 String?
+  flag                 String?               @db.VarChar(512)
   dynamicFlag          Boolean               @default(false)
   flagCaseSensitive    Boolean               @default(true)
   autoCheckType        String                @default("HTTP_API")
@@ -167,7 +168,7 @@ model Instance {
   id            String         @id @default(uuid())
   userId        String
   user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
-  challengeId   String
+  challengeId   String         @db.VarChar(64)
   challenge     Challenge      @relation(fields: [challengeId], references: [id], onDelete: Cascade)
   
   // Proxmox / Runtime specific identifiers
@@ -188,7 +189,7 @@ model Instance {
   attemptNumber   Int            @default(1)
   extensionsCount Int            @default(0)
   stopReason      String?
-  dynamicFlag     String?
+  dynamicFlag     String?        @db.VarChar(512)
   verifyToken     String?        @unique
 
   createdAt       DateTime       @default(now())
@@ -206,10 +207,10 @@ model Submission {
   id                 String    @id @default(uuid())
   userId             String
   user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  challengeId        String
+  challengeId        String    @db.VarChar(64)
   challenge          Challenge @relation(fields: [challengeId], references: [id], onDelete: Cascade)
   instanceId         String?
-  flag               String
+  flag               String    @db.VarChar(512)
   verificationMethod String    @default("FLAG")
   points             Int
   scoreBreakdown     Json      @default("{}")
@@ -252,7 +253,7 @@ model VerificationRequest {
   id            String       @id @default(uuid())
   userId        String
   user          User         @relation(fields: [userId], references: [id], onDelete: Cascade)
-  challengeId   String
+  challengeId   String       @db.VarChar(64)
   challenge     Challenge    @relation(fields: [challengeId], references: [id], onDelete: Cascade)
   instanceId    String?
   status        ReviewStatus @default(PENDING)
@@ -273,7 +274,7 @@ model ChallengeUserAccess {
   id            String                @id @default(uuid())
   userId        String
   user          User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
-  challengeId   String
+  challengeId   String                @db.VarChar(64)
   challenge     Challenge             @relation(fields: [challengeId], references: [id], onDelete: Cascade)
   status        ChallengeAccessStatus @default(NORMAL)
   penaltyPoints Int                   @default(0)
@@ -294,7 +295,7 @@ model TeamChallengeProject {
   team                 TeamType
   title                String
   description          String?
-  challengeId          String?
+  challengeId          String?           @db.VarChar(64)
   challenge            Challenge?        @relation(fields: [challengeId], references: [id], onDelete: SetNull)
   uploadedById         String
   uploadedBy           User              @relation(fields: [uploadedById], references: [id], onDelete: Cascade)
@@ -325,7 +326,7 @@ model TeamPointAward {
   userId      String
   user        User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   team        TeamType
-  challengeId String?
+  challengeId String?              @db.VarChar(64)
   points      Int
   note        String?
   awardedById String?
@@ -356,7 +357,7 @@ model Notification {
   severity          NotificationSeverity   @default(INFO)
   targetType        NotificationTargetType @default(ALL)
   targetLevel       String?
-  targetChallengeId String?
+  targetChallengeId String?                @db.VarChar(64)
   targetChallenge   Challenge?             @relation(fields: [targetChallengeId], references: [id], onDelete: SetNull)
   targetTeam        TeamType?
   isActive          Boolean                @default(true)
@@ -392,7 +393,7 @@ model BugReport {
   category       ReportCategory @default(BUG)
   title          String
   description    String
-  challengeId    String?
+  challengeId    String?        @db.VarChar(64)
   challenge      Challenge?     @relation(fields: [challengeId], references: [id], onDelete: SetNull)
   pageContext    String?
   pdfFileName    String?

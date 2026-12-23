@@ -99,6 +99,22 @@ export async function getUserPointsTotals(userId: string): Promise<UserPointsTot
   };
 }
 
+export function computeSetTotalPointsDelta(
+  targetTotalPoints: number,
+  totals: Pick<
+    UserPointsTotals,
+    'submissionPoints' | 'teamPoints' | 'adjustmentPoints' | 'convertedPoints'
+  >
+): number {
+  const roundedTarget = Math.max(0, Math.round(targetTotalPoints));
+  const currentActiveRaw =
+    totals.submissionPoints +
+    totals.teamPoints +
+    totals.adjustmentPoints -
+    totals.convertedPoints;
+  return roundedTarget - currentActiveRaw;
+}
+
 export async function getAllUsersPointsMap(): Promise<Map<string, UserPointsTotals>> {
   const [subGroups, teamGroups, adjGroups, users] = await Promise.all([
     prisma.submission.groupBy({

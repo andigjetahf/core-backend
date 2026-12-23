@@ -56,7 +56,14 @@ export const getMyReports = async (req: Request, res: Response): Promise<void> =
 
   try {
     const reports = await prisma.bugReport.findMany({
-      where: { userId: req.user.id },
+      where: {
+        userId: req.user.id,
+        // Hide internal ANTICHEAT:* violation alerts from the student's personal report history
+        OR: [
+          { pageContext: null },
+          { NOT: { pageContext: { startsWith: 'ANTICHEAT:' } } },
+        ],
+      },
       orderBy: { createdAt: 'desc' },
       take: 100,
       select: REPORT_BASE_SELECT,
@@ -144,6 +151,10 @@ export const createReport = async (req: Request, res: Response): Promise<void> =
       };
     }
 
+    // Heq prefiksin e rezervuar ANTICHEAT: (case-insensitive) që klientët të mos falsifikojnë sinjalet anti-cheat.
+    const rawPageContext = pageContext ? String(pageContext).trim().slice(0, 240) : '';
+    const sanitizedPageContext = rawPageContext.replace(/^(?:ANTICHEAT:\s*)+/i, '').trim() || null;
+
     const created = await prisma.bugReport.create({
       data: {
         userId: req.user.id,
@@ -151,7 +162,7 @@ export const createReport = async (req: Request, res: Response): Promise<void> =
         title: cleanTitle,
         description: cleanDescription,
         challengeId: validChallengeId,
-        pageContext: pageContext ? String(pageContext).trim().slice(0, 240) : null,
+        pageContext: sanitizedPageContext,
         ...pdfPayload,
         status: ReportStatus.OPEN,
       },
@@ -186,24 +197,30 @@ export const downloadReportPdf = async (req: Request, res: Response): Promise<vo
 
   try {
     const { id } = req.params;
-    const report = await prisma.bugReport.findUnique({
-      where: { id },
-      select: {
-        id: true,
-        userId: true,
-        pdfFileName: true,
-        pdfMimeType: true,
-        pdfData: true,
-      },
-    });
+    const [report, dbUser] = await Promise.all([
+      prisma.bugReport.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          userId: true,
+          pdfFileName: true,
+          pdfMimeType: true,
+          pdfData: true,
+        },
+      }),
+      prisma.user.findUnique({
+        where: { id: req.user.id },
+        select: { role: true },
+      }),
+    ]);
 
     if (!report || !report.pdfData || !report.pdfFileName) {
       res.status(404).json({ error: 'Ky raportim nuk ka dokument PDF të bashkangjitur.' });
       return;
     }
 
-    const isAdmin = req.user.role === 'ADMIN';
-    if (!isAdmin && report.userId !== req.user.id) {
+    const isAdmin = dbUser?.role === 'ADMIN';
+    if (!dbUser || (!isAdmin && report.userId !== req.user.id)) {
       res.status(403).json({ error: 'Nuk keni leje ta hapni këtë dokument.' });
       return;
     }
@@ -211,7 +228,8 @@ export const downloadReportPdf = async (req: Request, res: Response): Promise<vo
     const forceDownload = String(req.query.download || '').toLowerCase() === 'true';
     const disposition = forceDownload ? 'attachment' : 'inline';
 
-    res.setHeader('Content-Type', report.pdfMimeType || 'application/pdf');
+    // Vala C (Siguri XSS): forco gjithmonë application/pdf — mos beso pdfMimeType të ruajtur në DB.
+    res.setHeader('Content-Type', 'application/pdf');
     res.setHeader(
       'Content-Disposition',
       `${disposition}; filename="${report.pdfFileName.replace(/"/g, '')}"`

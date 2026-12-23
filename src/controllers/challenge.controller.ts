@@ -1,7 +1,12 @@
 import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { canUserAccessChallenge, getDifficultyRank } from '../lib/difficulty';
+import { canUserAccessTeamChallenge } from '../lib/teams';
 import { normalizeChallengeLinksFromDb } from '../lib/challenge-links';
+import {
+  getUserLessonUnlockStatus,
+  resolveChallengeLessonGate,
+} from '../services/lessons-unlock.service';
 import {
   checkAutoVerificationForUser,
   submitManualVerificationForUser,
@@ -47,7 +52,7 @@ export const listChallenges = async (req: Request, res: Response): Promise<void>
       userId
         ? prisma.user.findUnique({
             where: { id: userId },
-            select: { level: true, role: true, team: true },
+            select: { level: true, role: true, team: true, isTester: true },
           })
         : Promise.resolve(null),
       userId
@@ -84,33 +89,46 @@ export const listChallenges = async (req: Request, res: Response): Promise<void>
       }
     }
 
-    const effectiveRole = dbUser?.role ?? req.user?.role;
+    const effectiveRole = dbUser?.role === 'ADMIN' ? 'ADMIN' : 'USER';
     const effectiveLevel = dbUser?.level ?? 'Easy';
     const effectiveTeam = dbUser?.team ?? null;
+    const effectiveIsTester = Boolean(dbUser?.isTester || req.user?.isTester);
+    const bypassLessonLock = effectiveRole === 'ADMIN' || effectiveIsTester;
+
+    // Kontrollon progresin e mësimeve te CT 106 (fail-open nëse CT 106 nuk përgjigjet).
+    const unlockItems = userId
+      ? await getUserLessonUnlockStatus({
+          userId,
+          level: effectiveLevel,
+          team: effectiveTeam,
+          isAdmin: effectiveRole === 'ADMIN',
+          isTester: effectiveIsTester,
+        })
+      : null;
 
     const visibleChallenges = challenges
       .filter((ch) => {
-        if (!canUserAccessChallenge(effectiveRole, effectiveLevel, ch.difficulty)) return false;
-        if (ch.targetTeam && effectiveRole !== 'ADMIN' && ch.targetTeam !== effectiveTeam) {
+        if (!canUserAccessChallenge(effectiveRole, effectiveLevel, ch.difficulty, effectiveIsTester)) return false;
+        if (!canUserAccessTeamChallenge(effectiveRole, effectiveTeam, ch.targetTeam)) {
           return false;
         }
         return true;
-      })
-      .sort((a, b) => {
-        const catCmp = a.category.localeCompare(b.category);
-        if (catCmp !== 0) return catCmp;
-        const rankDiff = getDifficultyRank(a.difficulty) - getDifficultyRank(b.difficulty);
-        if (rankDiff !== 0) return rankDiff;
-        return a.name.localeCompare(b.name);
       })
       .map((ch) => {
         const sub = submissionByChallenge.get(ch.id);
         const rev = latestReviewByChallenge.get(ch.id);
         const acc = accessByChallenge.get(ch.id);
         const isBlocked = acc?.status === 'BLOCKED';
+        const isSolved = Boolean(sub);
         const penaltyPoints = Math.max(0, acc?.penaltyPoints ?? 0);
         const effectiveBasePoints = Math.max(0, ch.points - penaltyPoints);
         const isAdmin = effectiveRole === 'ADMIN';
+        const lessonGate = resolveChallengeLessonGate({
+          challengeSlug: ch.slug,
+          challengeCategory: ch.category,
+          unlockItems,
+          bypassLock: bypassLessonLock || isSolved,
+        });
         const safeChallenge = { ...ch } as Record<string, unknown>;
         if (!isAdmin) {
           delete safeChallenge.proxmoxNode;
@@ -120,33 +138,68 @@ export const listChallenges = async (req: Request, res: Response): Promise<void>
           delete safeChallenge.dockerImage;
         }
         return {
-          ...safeChallenge,
-          links: normalizeChallengeLinksFromDb(ch.links),
-          isSolved: Boolean(sub),
+          category: ch.category,
+          difficulty: ch.difficulty,
+          name: ch.name,
+          isSolved,
           isBlocked,
-          accessStatus: acc?.status ?? 'NORMAL',
-          penaltyPoints,
-          effectiveBasePoints,
-          blockReason: acc?.reason ?? null,
-          blockedAt: acc?.blockedAt ?? null,
-          isSealed: Boolean(sub || rev?.status === 'PENDING' || isBlocked),
-          solvedAt: sub?.solvedAt ?? null,
-          earnedPoints: sub?.points ?? null,
-          scoreBreakdown: sub?.scoreBreakdown ?? null,
-          verificationMethod: sub?.verificationMethod ?? null,
-          reviewRequest: rev
-            ? {
-                id: rev.id,
-                status: rev.status,
-                submissionUrl: rev.submissionUrl ?? null,
-                notes: rev.notes,
-                reviewerNotes: rev.reviewerNotes ?? null,
-                reviewedAt: rev.reviewedAt ?? null,
-                createdAt: rev.createdAt,
-              }
-            : null,
+          isLockedByLesson: lessonGate.isLockedByLesson,
+          payload: {
+            ...safeChallenge,
+            links: normalizeChallengeLinksFromDb(ch.links),
+            isSolved,
+            isBlocked,
+            isLockedByLesson: lessonGate.isLockedByLesson,
+            requiredLessonId: lessonGate.requiredLessonId,
+            requiredLessonTitle: lessonGate.requiredLessonTitle,
+            lessonProgressPercent: lessonGate.lessonProgressPercent,
+            lessonRewardAwarded: lessonGate.lessonRewardAwarded,
+            accessStatus: acc?.status ?? 'NORMAL',
+            penaltyPoints,
+            effectiveBasePoints,
+            blockReason: acc?.reason ?? null,
+            blockedAt: acc?.blockedAt ?? null,
+            isSealed: Boolean(sub || rev?.status === 'PENDING' || isBlocked),
+            solvedAt: sub?.solvedAt ?? null,
+            earnedPoints: sub?.points ?? null,
+            scoreBreakdown: sub?.scoreBreakdown ?? null,
+            verificationMethod: sub?.verificationMethod ?? null,
+            reviewRequest: rev
+              ? {
+                  id: rev.id,
+                  status: rev.status,
+                  submissionUrl: rev.submissionUrl ?? null,
+                  notes: rev.notes,
+                  reviewerNotes: rev.reviewerNotes ?? null,
+                  reviewedAt: rev.reviewedAt ?? null,
+                  createdAt: rev.createdAt,
+                }
+              : null,
+          },
         };
-      });
+      })
+      // Renditje me 3 grupe:
+      // 0 = Të pazgjidhurat & të hapura në fillim
+      // 1 = Të mbyllurat nga mësimi ose të bllokuarat në mes
+      // 2 = Të zgjidhurat në fund
+      .sort((a, b) => {
+        const groupOf = (item: { isSolved: boolean; isBlocked: boolean; isLockedByLesson: boolean }) => {
+          if (item.isSolved) return 2;
+          if (item.isBlocked || item.isLockedByLesson) return 1;
+          return 0;
+        };
+        const groupDiff = groupOf(a) - groupOf(b);
+        if (groupDiff !== 0) return groupDiff;
+        const catCmp = a.category.localeCompare(b.category);
+        if (catCmp !== 0) return catCmp;
+        const rankDiff = getDifficultyRank(a.difficulty) - getDifficultyRank(b.difficulty);
+        if (rankDiff !== 0) return rankDiff;
+        return a.name.localeCompare(b.name, undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        });
+      })
+      .map((entry) => entry.payload);
 
     res.status(200).json(visibleChallenges);
   } catch (err) {
@@ -154,6 +207,66 @@ export const listChallenges = async (req: Request, res: Response): Promise<void>
     res.status(500).json({ error: 'Failed to list challenges' });
   }
 };
+
+// Helper i përbashkët KISS: zbaton gate-in e mësimeve (>75%) edhe te dorëzimet (submit-flag, check, manual-review).
+// Ruan fail-open nëse CT 106 bie dhe bypass për ADMIN, CTFTester dhe sfidat tashmë të zgjidhura.
+async function checkLessonGateForSubmission(
+  userId: string,
+  jwtIsTester: boolean | undefined,
+  challengeId: string
+): Promise<{ locked: false } | { locked: true; message: string; requiredLessonId: string | null }> {
+  const [challenge, dbUser, existingSubmission] = await Promise.all([
+    prisma.challenge.findUnique({
+      where: { id: challengeId },
+      select: { id: true, slug: true, category: true },
+    }),
+    prisma.user.findUnique({
+      where: { id: userId },
+      select: { role: true, level: true, team: true, isTester: true },
+    }),
+    prisma.submission.findUnique({
+      where: { userId_challengeId: { userId, challengeId } },
+      select: { id: true },
+    }),
+  ]);
+
+  if (!challenge || existingSubmission) {
+    return { locked: false };
+  }
+
+  const effectiveRole = dbUser?.role === 'ADMIN' ? 'ADMIN' : 'USER';
+  const effectiveIsTester = Boolean(dbUser?.isTester || jwtIsTester);
+  if (effectiveRole === 'ADMIN' || effectiveIsTester) {
+    return { locked: false };
+  }
+
+  const unlockItems = await getUserLessonUnlockStatus({
+    userId,
+    level: dbUser?.level ?? 'Easy',
+    team: dbUser?.team ?? null,
+    isAdmin: false,
+    isTester: false,
+  });
+
+  const gate = resolveChallengeLessonGate({
+    challengeSlug: challenge.slug,
+    challengeCategory: challenge.category,
+    unlockItems,
+    bypassLock: false,
+  });
+
+  if (!gate.isLockedByLesson) {
+    return { locked: false };
+  }
+
+  return {
+    locked: true,
+    requiredLessonId: gate.requiredLessonId,
+    message: gate.requiredLessonTitle
+      ? `Përfundoni mësimin "${gate.requiredLessonTitle}" (>75%) para se të dorëzoni këtë sfidë.`
+      : 'Përfundoni mësimin përkatës (>75%) para se të dorëzoni këtë sfidë.',
+  };
+}
 
 export const submitChallengeFlag = async (req: Request, res: Response): Promise<void> => {
   if (!req.user) {
@@ -165,6 +278,18 @@ export const submitChallengeFlag = async (req: Request, res: Response): Promise<
   const { flag } = req.body as { flag?: string };
 
   try {
+    const lessonLock = await checkLessonGateForSubmission(req.user.id, req.user.isTester, id);
+    if (lessonLock.locked) {
+      res.status(403).json({
+        ok: false,
+        solved: false,
+        code: 'LESSON_LOCKED',
+        requiredLessonId: lessonLock.requiredLessonId,
+        message: lessonLock.message,
+      });
+      return;
+    }
+
     const result = await verifyFlagForUser({
       userId: req.user.id,
       userRole: req.user.role,
@@ -187,6 +312,18 @@ export const checkChallengeAuto = async (req: Request, res: Response): Promise<v
   const { id } = req.params;
 
   try {
+    const lessonLock = await checkLessonGateForSubmission(req.user.id, req.user.isTester, id);
+    if (lessonLock.locked) {
+      res.status(403).json({
+        ok: false,
+        solved: false,
+        code: 'LESSON_LOCKED',
+        requiredLessonId: lessonLock.requiredLessonId,
+        message: lessonLock.message,
+      });
+      return;
+    }
+
     const result = await checkAutoVerificationForUser({
       userId: req.user.id,
       challengeId: id,
@@ -208,6 +345,18 @@ export const submitChallengeManualReview = async (req: Request, res: Response): 
   const { submissionUrl, notes } = req.body as { submissionUrl?: string; notes?: string };
 
   try {
+    const lessonLock = await checkLessonGateForSubmission(req.user.id, req.user.isTester, id);
+    if (lessonLock.locked) {
+      res.status(403).json({
+        ok: false,
+        solved: false,
+        code: 'LESSON_LOCKED',
+        requiredLessonId: lessonLock.requiredLessonId,
+        message: lessonLock.message,
+      });
+      return;
+    }
+
     const result = await submitManualVerificationForUser({
       userId: req.user.id,
       userRole: req.user.role,

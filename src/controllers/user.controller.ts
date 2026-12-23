@@ -77,6 +77,8 @@ export const upsertUser = async (req: Request, res: Response): Promise<void> => 
               level: existingLegacy.level,
               preferredNode: existingLegacy.preferredNode,
               assignedNode: existingLegacy.assignedNode,
+              team: existingLegacy.team,
+              convertedPoints: existingLegacy.convertedPoints,
               createdAt: existingLegacy.createdAt,
             },
           });

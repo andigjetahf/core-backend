@@ -16,6 +16,8 @@ import {
 import { config } from '../config';
 import { prisma } from '../lib/prisma';
 import { deprovisionTrackedInstance } from '../lib/deprovision';
+import { decodeAndValidatePdfBase64 } from '../lib/teams';
+import { labProxyService } from './lab-proxy.service';
 
 const BACKUP_DIR = process.env.CHALLENGE_BACKUP_DIR || path.resolve(process.cwd(), 'backups');
 const MAX_PLATFORM_SNAPSHOTS = 20;
@@ -31,6 +33,7 @@ export interface PlatformBackupSnapshotInfo {
   exportedBy: string | null;
   bankIncluded: boolean;
   siaIncluded?: boolean;
+  lessonsIncluded?: boolean;
   counts: Record<string, number>;
 }
 
@@ -43,6 +46,8 @@ export interface PlatformBackupDocument {
   bankError?: string | null;
   siaIncluded?: boolean;
   siaError?: string | null;
+  lessonsIncluded?: boolean;
+  lessonsError?: string | null;
   counts: Record<string, number>;
   core: {
     systemSettings: any[];
@@ -72,6 +77,16 @@ export interface PlatformBackupDocument {
     knowledge: any[];
     conversations: any[];
     messages: any[];
+  } | null;
+  lessons?: {
+    lessons: any[];
+    progress: any[];
+    wikiEntries?: any[];
+    tutorials?: any[];
+    exercises?: any[];
+    exerciseAttempts?: any[];
+    quizQuestions?: any[];
+    quizAttempts?: any[];
   } | null;
 }
 
@@ -284,6 +299,95 @@ async function restoreSiaDatabase(
   }
 }
 
+async function exportLessonsDatabase(): Promise<{
+  included: boolean;
+  error: string | null;
+  data: NonNullable<PlatformBackupDocument['lessons']> | null;
+}> {
+  if (!config.lessonsInternalSecret) {
+    return {
+      included: false,
+      error: 'LESSONS_INTERNAL_SECRET nuk është konfiguruar te core-backend.',
+      data: null,
+    };
+  }
+
+  try {
+    const res = await fetch(`${config.lessonsServiceUrl}/api/internal/lessons/export`, {
+      method: 'GET',
+      headers: {
+        'X-Internal-Secret': config.lessonsInternalSecret,
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+      return {
+        included: false,
+        error: errBody?.error || `Lessons HTTP ${res.status}`,
+        data: null,
+      };
+    }
+
+    const body = (await res.json()) as {
+      lessons?: NonNullable<PlatformBackupDocument['lessons']>;
+    };
+    if (!body?.lessons) {
+      return { included: false, error: 'Përgjigje e zbrazët nga shërbimi i Mësimeve.', data: null };
+    }
+    return { included: true, error: null, data: body.lessons };
+  } catch (err: any) {
+    return {
+      included: false,
+      error: err?.message || 'Shërbimi i Mësimeve (CT 106) nuk u arrit.',
+      data: null,
+    };
+  }
+}
+
+async function restoreLessonsDatabase(
+  mode: PlatformRestoreMode,
+  lessonsData: NonNullable<PlatformBackupDocument['lessons']>
+): Promise<{ restored: boolean; error: string | null }> {
+  if (!config.lessonsInternalSecret) {
+    return {
+      restored: false,
+      error: 'LESSONS_INTERNAL_SECRET nuk është konfiguruar te core-backend.',
+    };
+  }
+
+  try {
+    const res = await fetch(`${config.lessonsServiceUrl}/api/internal/lessons/restore`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Internal-Secret': config.lessonsInternalSecret,
+      },
+      body: JSON.stringify({ mode, data: lessonsData }),
+      signal: AbortSignal.timeout(60000),
+    });
+
+    const data = (await res.json().catch(() => null)) as {
+      success?: boolean;
+      error?: string;
+    } | null;
+
+    if (!res.ok || !data?.success) {
+      return {
+        restored: false,
+        error: data?.error || `Lessons restore HTTP ${res.status}`,
+      };
+    }
+    return { restored: true, error: null };
+  } catch (err: any) {
+    return {
+      restored: false,
+      error: err?.message || 'Lessons restore failed',
+    };
+  }
+}
+
 export async function exportFullPlatformAndSnapshot(
   exportedBy: string,
   prefix = 'platform'
@@ -309,6 +413,7 @@ export async function exportFullPlatformAndSnapshot(
     closedInstances,
     bankExport,
     siaExport,
+    lessonsExport,
   ] = await Promise.all([
     prisma.systemSetting.findMany(),
     prisma.user.findMany({ orderBy: { createdAt: 'asc' } }),
@@ -333,6 +438,7 @@ export async function exportFullPlatformAndSnapshot(
     }),
     exportBankDatabase(),
     exportSiaDatabase(),
+    exportLessonsDatabase(),
   ]);
 
   const serializedTeamProjects = teamChallengeProjects.map((p) => ({
@@ -380,6 +486,7 @@ export async function exportFullPlatformAndSnapshot(
 
   const bankData = bankExport.data;
   const siaData = siaExport.data;
+  const lessonsData = lessonsExport.data;
   const counts: Record<string, number> = {
     users: users.length,
     challenges: challenges.length,
@@ -402,6 +509,12 @@ export async function exportFullPlatformAndSnapshot(
     siaKnowledge: siaData?.knowledge?.length ?? 0,
     siaConversations: siaData?.conversations?.length ?? 0,
     siaMessages: siaData?.messages?.length ?? 0,
+    lessonsItems: lessonsData?.lessons?.length ?? 0,
+    lessonsProgress: lessonsData?.progress?.length ?? 0,
+    lessonsWiki: lessonsData?.wikiEntries?.length ?? 0,
+    lessonsTutorials: lessonsData?.tutorials?.length ?? 0,
+    lessonsExercises: lessonsData?.exercises?.length ?? 0,
+    lessonsQuizQuestions: lessonsData?.quizQuestions?.length ?? 0,
   };
 
   const document: PlatformBackupDocument = {
@@ -413,6 +526,8 @@ export async function exportFullPlatformAndSnapshot(
     bankError: bankExport.error,
     siaIncluded: siaExport.included,
     siaError: siaExport.error,
+    lessonsIncluded: lessonsExport.included,
+    lessonsError: lessonsExport.error,
     counts,
     core: {
       systemSettings,
@@ -432,6 +547,7 @@ export async function exportFullPlatformAndSnapshot(
     },
     bank: bankData,
     sia: siaData,
+    lessons: lessonsData,
   };
 
   const json = JSON.stringify(document, null, 2);
@@ -479,6 +595,7 @@ export async function listPlatformSnapshots(): Promise<PlatformBackupSnapshotInf
           exportedBy: parsed?.exportedBy ?? null,
           bankIncluded: Boolean(parsed?.bankIncluded),
           siaIncluded: Boolean(parsed?.siaIncluded),
+          lessonsIncluded: Boolean(parsed?.lessonsIncluded),
           counts: parsed?.counts ?? {},
         };
       })
@@ -557,10 +674,12 @@ export async function restoreFullPlatform(opts: {
   dryRun: boolean;
   restoreBank: boolean;
   restoreSia?: boolean;
+  restoreLessons?: boolean;
   actor: string;
 }) {
   const { document, mode, dryRun, restoreBank, actor } = opts;
   const restoreSia = opts.restoreSia !== false;
+  const restoreLessons = opts.restoreLessons !== false;
   const core = document.core;
 
   const incomingCounts: Record<string, number> = {
@@ -585,6 +704,15 @@ export async function restoreFullPlatform(opts: {
     siaKnowledge: document.sia?.knowledge?.length ?? 0,
     siaConversations: document.sia?.conversations?.length ?? 0,
     siaMessages: document.sia?.messages?.length ?? 0,
+    lessonsItems: document.lessons?.lessons?.length ?? 0,
+    lessonsProgress: document.lessons?.progress?.length ?? 0,
+    lessonsWiki: document.lessons?.wikiEntries?.length ?? 0,
+    // Përfshin edhe tutorialet dhe tentativat e ushtrimeve/kuizeve në dry-run për përputhje të plotë me eksportin.
+    lessonsTutorials: document.lessons?.tutorials?.length ?? 0,
+    lessonsExercises: document.lessons?.exercises?.length ?? 0,
+    lessonsExerciseAttempts: document.lessons?.exerciseAttempts?.length ?? 0,
+    lessonsQuizQuestions: document.lessons?.quizQuestions?.length ?? 0,
+    lessonsQuizAttempts: document.lessons?.quizAttempts?.length ?? 0,
   };
 
   if (dryRun) {
@@ -602,6 +730,8 @@ export async function restoreFullPlatform(opts: {
       willRestoreBank: Boolean(restoreBank && document.bank),
       siaIncludedInBackup: Boolean(document.sia),
       willRestoreSia: Boolean(restoreSia && document.sia),
+      lessonsIncludedInBackup: Boolean(document.lessons),
+      willRestoreLessons: Boolean(restoreLessons && document.lessons),
       incomingCounts,
       currentCounts: {
         users: curUsers,
@@ -967,7 +1097,16 @@ export async function restoreFullPlatform(opts: {
             : p.status === 'LOST'
             ? TeamVerdictStatus.LOST
             : TeamVerdictStatus.PENDING;
-        const pdfBuffer = Buffer.from(String(p.pdfDataBase64 || ''), 'base64');
+        // Siguri & Graceful Degradation: validojmë PDF-në (%PDF- + max 10 MB) para ruajtjes në DB.
+        // Për teamChallengeProjects, pdfData është NOT NULL ndaj anashkalojmë rreshtin e korruptuar.
+        const parsedPdf = decodeAndValidatePdfBase64(p.pdfDataBase64, p.pdfFileName || 'project.pdf');
+        if (parsedPdf.error || !parsedPdf.buffer || !parsedPdf.fileName) {
+          console.warn(
+            `[PlatformBackup] Skipping teamChallengeProject id=${String(p.id)} due to invalid PDF: ${parsedPdf.error || 'invalid PDF'}`
+          );
+          continue;
+        }
+        const pdfBuffer = parsedPdf.buffer;
         const challengeId = mapChallengeId(p.challengeId);
 
         const row = await tx.teamChallengeProject.upsert({
@@ -979,9 +1118,9 @@ export async function restoreFullPlatform(opts: {
             description: p.description ?? null,
             challengeId,
             uploadedById,
-            pdfFileName: String(p.pdfFileName || 'project.pdf'),
-            pdfMimeType: String(p.pdfMimeType || 'application/pdf'),
-            pdfSizeBytes: Number(p.pdfSizeBytes) || pdfBuffer.length,
+            pdfFileName: parsedPdf.fileName,
+            pdfMimeType: 'application/pdf',
+            pdfSizeBytes: pdfBuffer.length,
             pdfData: pdfBuffer,
             status,
             totalPointsAwarded: Number(p.totalPointsAwarded) || 0,
@@ -1103,10 +1242,24 @@ export async function restoreFullPlatform(opts: {
           br.status === 'REVIEWING' || br.status === 'RESOLVED' || br.status === 'DISMISSED'
             ? br.status
             : ReportStatus.OPEN;
-        const pdfBuffer =
-          typeof br.pdfDataBase64 === 'string' && br.pdfDataBase64.trim()
-            ? Buffer.from(br.pdfDataBase64, 'base64')
-            : null;
+        // Siguri & Graceful Degradation: valido PDF-në (%PDF- + max 10 MB); nëse dështon, ruaj raportin pa PDF.
+        let pdfBuffer: Buffer | null = null;
+        let pdfFileName: string | null = null;
+        let pdfMimeType: string | null = null;
+        let pdfSizeBytes: number | null = null;
+        if (typeof br.pdfDataBase64 === 'string' && br.pdfDataBase64.trim()) {
+          const parsedPdf = decodeAndValidatePdfBase64(br.pdfDataBase64, br.pdfFileName || 'report.pdf');
+          if (parsedPdf.error || !parsedPdf.buffer || !parsedPdf.fileName) {
+            console.warn(
+              `[PlatformBackup] Skipping invalid PDF during restore for bugReport id=${String(br.id)}: ${parsedPdf.error || 'invalid PDF'}`
+            );
+          } else {
+            pdfBuffer = parsedPdf.buffer;
+            pdfFileName = parsedPdf.fileName;
+            pdfMimeType = 'application/pdf';
+            pdfSizeBytes = pdfBuffer.length;
+          }
+        }
         await tx.bugReport.upsert({
           where: { id: String(br.id) },
           create: {
@@ -1117,9 +1270,9 @@ export async function restoreFullPlatform(opts: {
             description: String(br.description || ''),
             challengeId: mapChallengeId(br.challengeId),
             pageContext: br.pageContext ?? null,
-            pdfFileName: br.pdfFileName ?? null,
-            pdfMimeType: pdfBuffer ? String(br.pdfMimeType || 'application/pdf') : null,
-            pdfSizeBytes: pdfBuffer ? Number(br.pdfSizeBytes) || pdfBuffer.length : null,
+            pdfFileName,
+            pdfMimeType,
+            pdfSizeBytes,
             pdfData: pdfBuffer,
             status,
             adminReply: br.adminReply ?? null,
@@ -1134,11 +1287,12 @@ export async function restoreFullPlatform(opts: {
             reviewedById: br.reviewedById ?? null,
             reviewedByName: br.reviewedByName ?? null,
             reviewedAt: asNullableDate(br.reviewedAt),
-            ...(pdfBuffer
+            // Vala C: përdor metadata-n e sanitizuar nga decodeAndValidatePdfBase64 (jo vlerat raw nga JSON).
+            ...(pdfBuffer && pdfFileName
               ? {
-                  pdfFileName: br.pdfFileName ?? 'argument-prove.pdf',
-                  pdfMimeType: String(br.pdfMimeType || 'application/pdf'),
-                  pdfSizeBytes: Number(br.pdfSizeBytes) || pdfBuffer.length,
+                  pdfFileName,
+                  pdfMimeType: 'application/pdf',
+                  pdfSizeBytes: pdfBuffer.length,
                   pdfData: pdfBuffer,
                 }
               : {}),
@@ -1194,6 +1348,8 @@ export async function restoreFullPlatform(opts: {
     { timeout: 60_000 }
   );
 
+  labProxyService.invalidateCache();
+
   let bankResult: { restored: boolean; error: string | null; counts?: Record<string, number> } = {
     restored: false,
     error: null,
@@ -1212,8 +1368,20 @@ export async function restoreFullPlatform(opts: {
     siaResult = await restoreSiaDatabase(mode, document.sia);
   }
 
+  let lessonsResult: { restored: boolean; error: string | null } = {
+    restored: false,
+    error: null,
+  };
+
+  if (restoreLessons && document.lessons) {
+    lessonsResult = await restoreLessonsDatabase(mode, document.lessons);
+  }
+
+  const hasSubsystemError = Boolean(bankResult.error || siaResult.error || lessonsResult.error);
+
   return {
-    success: true,
+    success: !hasSubsystemError,
+    partialFailure: hasSubsystemError,
     dryRun: false,
     mode,
     safetyBackupFile: safety?.filename ?? null,
@@ -1224,5 +1392,8 @@ export async function restoreFullPlatform(opts: {
     siaRequested: Boolean(restoreSia && document.sia),
     siaRestored: siaResult.restored,
     siaError: siaResult.error,
+    lessonsRequested: Boolean(restoreLessons && document.lessons),
+    lessonsRestored: lessonsResult.restored,
+    lessonsError: lessonsResult.error,
   };
 }

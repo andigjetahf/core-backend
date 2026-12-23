@@ -1,5 +1,5 @@
 import http, { IncomingMessage, ServerResponse } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import { InstanceStatus } from '@prisma/client';
@@ -7,6 +7,8 @@ import { prisma } from '../lib/prisma';
 import { config } from '../config';
 import { auditLog } from '../lib/audit-log';
 import {
+  LAB_SESSION_COOKIE_NAME,
+  LabAccessResult,
   stripLabSessionFromCookieHeader,
   verifyLabProxyAccess,
 } from '../lib/lab-session';
@@ -15,12 +17,26 @@ interface UpstreamTarget {
   host: string;
   port: number;
   instanceId: string;
+  userId: string;
   username: string;
 }
 
 type TargetLookupResult =
   | { ok: true; target: UpstreamTarget }
   | { ok: false; statusCode: number; title: string; message: string };
+
+interface CachedActiveInstance {
+  id: string;
+  userId: string;
+  status: InstanceStatus;
+  ipAddress: string | null;
+  remoteNodeIp: string;
+  internalPort: number;
+  username: string;
+  connectionType: string;
+}
+
+const LAB_TARGET_CACHE_TTL_MS = 2500;
 
 export function sanitizeSubdomainLabel(input: string): string {
   return (
@@ -85,6 +101,18 @@ function sendHtmlStatus(
 
 class LabProxyService {
   private readonly readinessProbeToken = randomBytes(24).toString('hex');
+  private cacheGeneration = 0;
+  private activeTargetsCache: {
+    bySlug: Map<string, CachedActiveInstance>;
+    expiresAt: number;
+  } | null = null;
+  private inFlightSnapshot: Promise<Map<string, CachedActiveInstance>> | null = null;
+
+  invalidateCache(): void {
+    this.cacheGeneration += 1;
+    this.activeTargetsCache = null;
+    this.inFlightSnapshot = null;
+  }
 
   getReadinessProbeToken(): string {
     return this.readinessProbeToken;
@@ -154,24 +182,77 @@ class LabProxyService {
     } as T;
   }
 
+  private async loadActiveTargetsMap(forceFresh = false): Promise<Map<string, CachedActiveInstance>> {
+    const now = Date.now();
+    if (!forceFresh && this.activeTargetsCache && now < this.activeTargetsCache.expiresAt) {
+      return this.activeTargetsCache.bySlug;
+    }
+    if (!forceFresh && this.inFlightSnapshot) {
+      return this.inFlightSnapshot;
+    }
+
+    const startGeneration = this.cacheGeneration;
+    const queryPromise = prisma.instance
+      .findMany({
+        where: {
+          status: { in: [InstanceStatus.RUNNING, InstanceStatus.PROVISIONING] },
+        },
+        select: {
+          id: true,
+          userId: true,
+          status: true,
+          ipAddress: true,
+          remoteNodeIp: true,
+          internalPort: true,
+          user: { select: { username: true } },
+          challenge: { select: { connectionType: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      })
+      .then((activeInstances) => {
+        const bySlug = new Map<string, CachedActiveInstance>();
+        for (const inst of activeInstances) {
+          const username = inst.user?.username;
+          if (!username) continue;
+          const slug = sanitizeSubdomainLabel(username);
+          if (!bySlug.has(slug)) {
+            bySlug.set(slug, {
+              id: inst.id,
+              userId: inst.userId,
+              status: inst.status,
+              ipAddress: inst.ipAddress,
+              remoteNodeIp: inst.remoteNodeIp,
+              internalPort: inst.internalPort,
+              username,
+              connectionType: inst.challenge?.connectionType || 'HTTP',
+            });
+          }
+        }
+        if (this.cacheGeneration === startGeneration) {
+          this.activeTargetsCache = {
+            bySlug,
+            expiresAt: Date.now() + LAB_TARGET_CACHE_TTL_MS,
+          };
+        }
+        return bySlug;
+      });
+
+    if (forceFresh) {
+      return queryPromise;
+    }
+
+    this.inFlightSnapshot = queryPromise.finally(() => {
+      this.inFlightSnapshot = null;
+    });
+    return this.inFlightSnapshot;
+  }
+
   private async resolveActiveHttpTarget(
     usernameSlug: string,
     allowProvisioningWithIp = false
   ): Promise<TargetLookupResult> {
-    const activeInstances = await prisma.instance.findMany({
-      where: {
-        status: { in: [InstanceStatus.RUNNING, InstanceStatus.PROVISIONING] },
-      },
-      include: {
-        user: { select: { username: true } },
-        challenge: { select: { connectionType: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-
-    const matched = activeInstances.find(
-      (inst) => inst.user?.username && sanitizeSubdomainLabel(inst.user.username) === usernameSlug
-    );
+    const targetsBySlug = await this.loadActiveTargetsMap(allowProvisioningWithIp);
+    const matched = targetsBySlug.get(usernameSlug);
 
     if (!matched) {
       return {
@@ -191,7 +272,7 @@ class LabProxyService {
       };
     }
 
-    const connType = (matched.challenge?.connectionType || 'HTTP').toUpperCase();
+    const connType = (matched.connectionType || 'HTTP').toUpperCase();
     if (connType !== 'HTTP') {
       return {
         ok: false,
@@ -223,7 +304,8 @@ class LabProxyService {
         host: targetHost,
         port: targetPort,
         instanceId: matched.id,
-        username: matched.user.username,
+        userId: matched.userId,
+        username: matched.username,
       },
     };
   }
@@ -256,7 +338,11 @@ class LabProxyService {
   private stripCookieDomain(setCookieHeader: string[] | string | undefined): string[] | undefined {
     if (!setCookieHeader) return undefined;
     const list = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
-    return list.map((cookie) => cookie.replace(/;\s*Domain=[^;]+/gi, ''));
+    const cookiePrefix = `${LAB_SESSION_COOKIE_NAME.toLowerCase()}=`;
+    const filtered = list
+      .filter((cookie) => !cookie.trim().toLowerCase().startsWith(cookiePrefix))
+      .map((cookie) => cookie.replace(/;\s*Domain=[^;]+/gi, ''));
+    return filtered.length > 0 ? filtered : undefined;
   }
 
   async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -271,8 +357,12 @@ class LabProxyService {
     const isReadinessProbe =
       typeof probeHeader === 'string' &&
       Boolean(this.readinessProbeToken) &&
-      probeHeader === this.readinessProbeToken;
+      timingSafeEqual(
+        createHash('sha256').update(probeHeader, 'utf8').digest(),
+        createHash('sha256').update(this.readinessProbeToken, 'utf8').digest()
+      );
 
+    let accessResult: Extract<LabAccessResult, { ok: true }> | null = null;
     if (!isReadinessProbe && config.labProxy.requireAuth) {
       const access = await verifyLabProxyAccess(req, slug, sanitizeSubdomainLabel);
       if (!access.ok) {
@@ -289,6 +379,7 @@ class LabProxyService {
         sendHtmlStatus(res, access.statusCode, access.title, access.message);
         return;
       }
+      accessResult = access;
     }
 
     let lookup: TargetLookupResult;
@@ -306,6 +397,22 @@ class LabProxyService {
     }
 
     const { target } = lookup;
+    if (accessResult && accessResult.role !== 'ADMIN' && target.userId !== accessResult.userId) {
+      auditLog('LAB_PROXY_OWNER_ID_MISMATCH', {
+        slug,
+        tokenUserId: accessResult.userId,
+        targetUserId: target.userId,
+        ip: req.socket.remoteAddress,
+      });
+      sendHtmlStatus(
+        res,
+        403,
+        'Akses i ndaluar',
+        'Ky laborator i përket një studenti tjetër dhe nuk mund të hapet nga llogaria juaj.'
+      );
+      return;
+    }
+
     const originalHost = req.headers.host || `${slug}${this.getHostSuffix()}`;
     const forwardHeaders: http.OutgoingHttpHeaders = {
       ...req.headers,
@@ -315,6 +422,10 @@ class LabProxyService {
     };
     delete forwardHeaders['proxy-connection'];
     delete forwardHeaders['x-ctf-readiness-probe'];
+    // Never forward CyberRange platform Bearer JWT into untrusted student labs
+    if (accessResult?.authSource === 'bearer') {
+      delete forwardHeaders.authorization;
+    }
     const sanitizedCookie = stripLabSessionFromCookieHeader(req.headers.cookie);
     if (sanitizedCookie) {
       forwardHeaders.cookie = sanitizedCookie;
@@ -340,7 +451,12 @@ class LabProxyService {
           );
         }
         if (proxyRes.headers['set-cookie']) {
-          responseHeaders['set-cookie'] = this.stripCookieDomain(proxyRes.headers['set-cookie']);
+          const cleanedCookies = this.stripCookieDomain(proxyRes.headers['set-cookie']);
+          if (cleanedCookies) {
+            responseHeaders['set-cookie'] = cleanedCookies;
+          } else {
+            delete responseHeaders['set-cookie'];
+          }
         }
         if (isReadinessProbe) {
           responseHeaders['x-ctf-lab-proxy'] = 'verified';
@@ -363,7 +479,8 @@ class LabProxyService {
         res,
         502,
         'Laboratori po ngarkohet ose nuk përgjigjet',
-        `Aplikacioni brenda laboratorit (${target.host}:${target.port}) ende nuk po përgjigjet. Provo pas disa sekondash.`
+        // Siguri: mos ekspozoni IP-në/portin e brendshëm të kontejnerit në faqen 502 për studentët.
+        'Aplikacioni brenda laboratorit ende nuk po përgjigjet. Provo pas disa sekondash.'
       );
     });
 
@@ -393,6 +510,7 @@ class LabProxyService {
       return;
     }
 
+    let accessResult: Extract<LabAccessResult, { ok: true }> | null = null;
     if (config.labProxy.requireAuth) {
       const access = await verifyLabProxyAccess(req, slug, sanitizeSubdomainLabel);
       if (!access.ok) {
@@ -412,6 +530,7 @@ class LabProxyService {
         clientSocket.destroy();
         return;
       }
+      accessResult = access;
     }
 
     let lookup: TargetLookupResult;
@@ -429,6 +548,11 @@ class LabProxyService {
     }
 
     const { target } = lookup;
+    if (accessResult && accessResult.role !== 'ADMIN' && target.userId !== accessResult.userId) {
+      clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
     const originalHost = req.headers.host || `${slug}${this.getHostSuffix()}`;
 
     const upstreamSocket = net.connect({ host: target.host, port: target.port }, () => {
@@ -442,6 +566,13 @@ class LabProxyService {
         const lower = name.toLowerCase();
         if (lower === 'host') {
           headerLines.push(`${name}: ${target.host}:${target.port}`);
+        } else if (
+          lower === 'x-forwarded-host' ||
+          lower === 'x-forwarded-proto' ||
+          lower === 'x-ctf-readiness-probe' ||
+          (accessResult?.authSource === 'bearer' && lower === 'authorization')
+        ) {
+          continue;
         } else if (lower === 'cookie') {
           const sanitizedCookie = stripLabSessionFromCookieHeader(value);
           if (sanitizedCookie) {

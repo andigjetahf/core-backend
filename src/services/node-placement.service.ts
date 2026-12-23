@@ -31,7 +31,12 @@ export interface UserPlacementDecision {
   nodes: NodeEvaluation[];
 }
 
-const KNOWN_CLUSTER_NODES = ['pms1', 'pms2', 'pms3'];
+export const PROXMOX_NODE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
+const CONTROL_PLANE_NODE = (process.env.PROXMOX_CONTROL_PLANE_NODE || 'pms2').trim();
+
+export function isValidProxmoxNodeName(node: string): boolean {
+  return PROXMOX_NODE_NAME_REGEX.test(node.trim());
+}
 
 const FALLBACK_METRICS: ProxmoxNodeTelemetry[] = [
   {
@@ -80,7 +85,8 @@ const FALLBACK_METRICS: ProxmoxNodeTelemetry[] = [
 
 export class NodePlacementService {
   /**
-   * Scores pms1, pms2, pms3 in real time using Proxmox telemetry + DB active instances + DB user pre-assignments.
+   * Scores every live node reported by Proxmox `/nodes` (and only falls back to static defaults when
+   * CT 131 telemetry is unreachable) using RAM/CPU/disk headroom, active CTF instances, and pre-assignments.
    */
   async getClusterEvaluation(requiredRamMB = 1024, requiredDiskGB = 8): Promise<NodeEvaluation[]> {
     let telemetryLive = true;
@@ -127,12 +133,15 @@ export class NodePlacementService {
 
     const metricsMap = new Map<string, ProxmoxNodeTelemetry>();
     for (const m of liveMetrics) {
-      metricsMap.set(m.node, m);
+      if (m.node) {
+        metricsMap.set(m.node, m);
+      }
     }
-    for (const nodeName of KNOWN_CLUSTER_NODES) {
-      if (!metricsMap.has(nodeName)) {
-        const fb = FALLBACK_METRICS.find((x) => x.node === nodeName) || FALLBACK_METRICS[0];
-        metricsMap.set(nodeName, { ...fb, node: nodeName });
+
+    // Only use static fallback nodes when Proxmox cluster telemetry itself is unreachable
+    if (metricsMap.size === 0) {
+      for (const fb of FALLBACK_METRICS) {
+        metricsMap.set(fb.node, { ...fb });
       }
     }
 
@@ -181,8 +190,8 @@ export class NodePlacementService {
       score -= activeCtfInstances * 8;
       score -= preAssignedUsers * 2;
 
-      // Slight headroom offset for pms2 because it hosts CyberRange control-plane containers (115-119)
-      if (nodeName === 'pms2') {
+      // Slight headroom offset for control-plane node hosting CyberRange services (default: pms2)
+      if (CONTROL_PLANE_NODE && nodeName === CONTROL_PLANE_NODE) {
         score -= 10;
       }
 

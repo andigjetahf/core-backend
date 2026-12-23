@@ -3,15 +3,32 @@ import { InstanceStatus } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { challengeHostService } from './challenge-host.service';
 import { provisionTracker } from './provision-tracker.service';
+import { labProxyService } from './lab-proxy.service';
 import { runPassiveAutoChecksForActiveInstances } from './verification.service';
+import { acquireDistributedLock } from '../lib/redis';
 
 async function runCleanup(): Promise<void> {
-  const now = new Date();
+  const lock = await acquireDistributedLock('cleanup:worker', 55_000);
+  if (!lock.acquired) {
+    return;
+  }
+
+  try {
+    const now = new Date();
 
   const expiredInstances = await prisma.instance.findMany({
     where: {
-      status: { in: [InstanceStatus.PROVISIONING, InstanceStatus.RUNNING] },
-      expiresAt: { lte: now },
+      OR: [
+        {
+          status: { in: [InstanceStatus.PROVISIONING, InstanceStatus.RUNNING] },
+          expiresAt: { lte: now },
+        },
+        {
+          status: InstanceStatus.FAILED,
+          stopReason: 'CLEANUP_FAILED',
+          OR: [{ vmid: { not: null } }, { containerId: { not: null } }],
+        },
+      ],
     },
     select: {
       id: true,
@@ -32,7 +49,7 @@ async function runCleanup(): Promise<void> {
     return;
   }
 
-  console.log(`[CleanupWorker] Found ${expiredInstances.length} expired instance(s) to clean up.`);
+  console.log(`[CleanupWorker] Found ${expiredInstances.length} expired/leaked instance(s) to clean up.`);
 
   const results = await Promise.allSettled(
     expiredInstances.map(async (instance) => {
@@ -50,14 +67,18 @@ async function runCleanup(): Promise<void> {
           `[CleanupWorker] Deprovisioned instance ${instance.id} (VMID: ${instance.vmid ?? 'N/A'}, Node: ${instance.proxmoxNode ?? 'Docker'})`
         );
 
-        // Clear vmid & containerId when expiring so Proxmox can safely reuse VMIDs without unique conflicts
+        // Clear vmid & containerId only after deprovision succeeds so Proxmox can safely reuse VMIDs
         await prisma.instance.update({
           where: { id: instance.id },
           data: {
             status: InstanceStatus.EXPIRED,
             stoppedAt: now,
             stopReason:
-              instance.status === InstanceStatus.PROVISIONING ? 'PROVISION_TIMEOUT' : 'TTL_EXPIRED',
+              instance.status === InstanceStatus.FAILED
+                ? 'CLEANUP_RETRY_SUCCEEDED'
+                : instance.status === InstanceStatus.PROVISIONING
+                ? 'PROVISION_TIMEOUT'
+                : 'TTL_EXPIRED',
             lastVmid: instance.vmid ?? instance.lastVmid ?? null,
             vmid: null,
             containerId: null,
@@ -75,8 +96,6 @@ async function runCleanup(): Promise<void> {
               stoppedAt: now,
               stopReason: 'CLEANUP_FAILED',
               lastVmid: instance.vmid ?? instance.lastVmid ?? null,
-              vmid: null,
-              containerId: null,
             },
           })
           .catch((updateErr) =>
@@ -90,9 +109,13 @@ async function runCleanup(): Promise<void> {
     })
   );
 
-  const succeeded = results.filter((r) => r.status === 'fulfilled').length;
-  const failed = results.filter((r) => r.status === 'rejected').length;
-  console.log(`[CleanupWorker] Cleanup complete. Succeeded: ${succeeded}, Failed: ${failed}`);
+    const succeeded = results.filter((r) => r.status === 'fulfilled').length;
+    const failed = results.filter((r) => r.status === 'rejected').length;
+    labProxyService.invalidateCache();
+    console.log(`[CleanupWorker] Cleanup complete. Succeeded: ${succeeded}, Failed: ${failed}`);
+  } finally {
+    await lock.release();
+  }
 }
 
 export function startCleanupWorker(): void {

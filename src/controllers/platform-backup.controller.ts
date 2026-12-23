@@ -76,6 +76,7 @@ export const restorePlatformTotal = async (req: Request, res: Response): Promise
       dryRun,
       restoreBank,
       restoreSia,
+      restoreLessons,
     } = (req.body || {}) as {
       backupJson?: string;
       backupData?: unknown;
@@ -84,6 +85,7 @@ export const restorePlatformTotal = async (req: Request, res: Response): Promise
       dryRun?: boolean;
       restoreBank?: boolean;
       restoreSia?: boolean;
+      restoreLessons?: boolean;
     };
 
     const mode: PlatformRestoreMode = rawMode === 'replace_all' ? 'replace_all' : 'merge';
@@ -118,6 +120,7 @@ export const restorePlatformTotal = async (req: Request, res: Response): Promise
       dryRun: Boolean(dryRun),
       restoreBank: restoreBank !== false,
       restoreSia: restoreSia !== false,
+      restoreLessons: restoreLessons !== false,
       actor,
     });
 
@@ -127,6 +130,7 @@ export const restorePlatformTotal = async (req: Request, res: Response): Promise
         mode,
         bankRestored: (result as any).bankRestored,
         siaRestored: (result as any).siaRestored,
+        lessonsRestored: (result as any).lessonsRestored,
         safetyBackupFile: (result as any).safetyBackupFile,
       });
     }

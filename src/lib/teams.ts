@@ -14,6 +14,22 @@ export const TEAM_LABELS_SQ: Record<TeamType, string> = {
 
 export const MAX_TEAM_PDF_BYTES = 10 * 1024 * 1024; // 10 MB
 
+/**
+ * Checks whether a user may view, launch, and verify a challenge scoped to `targetTeam`.
+ * Purple Team spans both offensive and defensive tracks, so PURPLE members can access RED and BLUE labs.
+ */
+export function canUserAccessTeamChallenge(
+  userRole: string | null | undefined,
+  userTeam: TeamType | string | null | undefined,
+  targetTeam: TeamType | string | null | undefined
+): boolean {
+  if (!targetTeam) return true;
+  if (userRole === 'ADMIN') return true;
+  if (!userTeam) return false;
+  if (userTeam === TeamType.PURPLE) return true;
+  return userTeam === targetTeam;
+}
+
 export function normalizeTeamType(raw: unknown): TeamType | null {
   if (raw === undefined || raw === null) return null;
   const cleaned = String(raw)

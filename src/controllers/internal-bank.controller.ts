@@ -69,7 +69,17 @@ export const settleDailyPoints = async (req: Request, res: Response): Promise<vo
       getAllUsersPointsMap(),
       prisma.pointConversion.findMany({
         where: { settlementDate },
-        select: { userId: true },
+        select: {
+          userId: true,
+          pointsConverted: true,
+          copperAwarded: true,
+          user: {
+            select: {
+              username: true,
+              displayName: true,
+            },
+          },
+        },
       }),
     ]);
 
@@ -126,6 +136,17 @@ export const settleDailyPoints = async (req: Request, res: Response): Promise<vo
       });
     }
 
+    const allForDate = [
+      ...existingForDate.map((e) => ({
+        userId: e.userId,
+        username: e.user.username,
+        displayName: e.user.displayName,
+        pointsConverted: e.pointsConverted,
+        copperAwarded: e.copperAwarded,
+      })),
+      ...settled,
+    ];
+
     const totalPointsConverted = settled.reduce((s, item) => s + item.pointsConverted, 0);
 
     auditLog('BANK_DAILY_POINTS_SETTLED', {
@@ -138,6 +159,7 @@ export const settleDailyPoints = async (req: Request, res: Response): Promise<vo
     res.status(200).json({
       settlementDate,
       settled,
+      allForDate,
       totalPointsConverted,
     });
   } catch (err) {

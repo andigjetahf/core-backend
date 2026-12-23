@@ -14,6 +14,8 @@ const DEFAULT_MAINTENANCE_MESSAGE =
 const CACHE_TTL_MS = 3_000;
 let cachedState: { data: MaintenanceState; expiresAt: number } | null = null;
 
+let lastKnownState: MaintenanceState | null = null;
+
 export function invalidateMaintenanceCache(): void {
   cachedState = null;
 }
@@ -37,14 +39,14 @@ export async function getMaintenanceState(forceFresh = false): Promise<Maintenan
         : null,
     };
     cachedState = { data, expiresAt: now + CACHE_TTL_MS };
+    lastKnownState = data;
     return data;
-  } catch {
-    return {
-      maintenanceEnabled: false,
-      maintenanceMessage: DEFAULT_MAINTENANCE_MESSAGE,
-      maintenanceUpdatedBy: null,
-      maintenanceUpdatedAt: null,
-    };
+  } catch (err) {
+    console.error('[Maintenance] Failed to read system settings:', (err as Error)?.message || err);
+    if (lastKnownState) {
+      return lastKnownState;
+    }
+    throw err;
   }
 }
 
@@ -75,8 +77,8 @@ export const requireNotInMaintenance = async (
       select: { role: true, isTester: true },
     });
 
-    const isAdmin = dbUser?.role === 'ADMIN' || req.user.role === 'ADMIN';
-    const isTester = Boolean(dbUser?.isTester || req.user.isTester);
+    const isAdmin = dbUser?.role === 'ADMIN';
+    const isTester = Boolean(dbUser?.isTester);
 
     if (isAdmin || isTester) {
       next();
@@ -89,8 +91,11 @@ export const requireNotInMaintenance = async (
       maintenanceEnabled: true,
       maintenanceMessage: state.maintenanceMessage || DEFAULT_MAINTENANCE_MESSAGE,
     });
-  } catch {
-    // Do not hard-break if check fails unexpectedly
-    next();
+  } catch (err) {
+    console.error('[Maintenance] Fail-closed check error:', (err as Error)?.message || err);
+    res.status(503).json({
+      error: DEFAULT_MAINTENANCE_MESSAGE,
+      code: 'MAINTENANCE_CHECK_UNAVAILABLE',
+    });
   }
 };

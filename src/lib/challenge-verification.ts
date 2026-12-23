@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 export type VerificationType = 'FLAG' | 'AUTO_CHECK' | 'MANUAL';
 export type AutoCheckType = 'HTTP_API' | 'WEBHOOK' | 'EXEC_COMMAND';
@@ -241,6 +241,48 @@ function getNestedValue(obj: any, dotPath: string): unknown {
   return cur;
 }
 
+const JUICE_SHOP_KEY_ALIASES: Record<string, string[]> = {
+  scoreboardchallenge: ['scoreboardchallenge', 'score board'],
+  localxsschallenge: ['localxsschallenge', 'dom xss'],
+  xssbonuschallenge: ['xssbonuschallenge', 'bonus payload'],
+  privacypolicychallenge: ['privacypolicychallenge', 'privacy policy'],
+  errorhandlingchallenge: ['errorhandlingchallenge', 'error handling'],
+  confidentialdocumentchallenge: ['confidentialdocumentchallenge', 'confidential document'],
+  zerostarschallenge: ['zerostarschallenge', 'zero stars'],
+  repetitiveregistrationchallenge: ['repetitiveregistrationchallenge', 'repetitive registration'],
+  redirectcryptocurrencychallenge: [
+    'redirectcryptocurrencychallenge',
+    'redirectallowlistchallenge',
+    'outdated allowlist',
+  ],
+  redirectallowlistchallenge: [
+    'redirectallowlistchallenge',
+    'redirectcryptocurrencychallenge',
+    'outdated allowlist',
+  ],
+  bullychatbotchallenge: ['bullychatbotchallenge', 'bully chatbot'],
+  // Faza 23: Alias i sigurt për verifikimin automatik të Sfidës #21 (21. Login Jim)
+  loginjimchallenge: ['loginjimchallenge', 'login jim'],
+  // Faza 24: Alias i sigurt për verifikimin automatik të Sfidës #22 (22. Login Bender)
+  loginbenderchallenge: ['loginbenderchallenge', 'login bender'],
+  // Faza 25: Alias i sigurt për verifikimin automatik të Sfidës #23 (23. Password Strength)
+  weakpasswordchallenge: ['weakpasswordchallenge', 'password strength'],
+  // Faza 26: Alias i sigurt për verifikimin automatik të Sfidës #24 (24. Five-Star Feedback)
+  fivestarfeedbackchallenge: ['fivestarfeedbackchallenge', 'five-star feedback', 'five star feedback'],
+  // Faza 27: Alias i sigurt për verifikimin automatik të Sfidës #25 (25. Weird Crypto)
+  weirdcryptochallenge: ['weirdcryptochallenge', 'weird crypto'],
+  // Faza 28: Alias i sigurt për verifikimin automatik të Sfidës #26 (26. Deprecated Interface)
+  deprecatedinterfacechallenge: ['deprecatedinterfacechallenge', 'deprecated interface'],
+  // Faza 29: Alias i sigurt për verifikimin automatik të Sfidës #27 (27. Reflected XSS)
+  reflectedxsschallenge: ['reflectedxsschallenge', 'reflected xss'],
+  // Faza 30: Alias i sigurt për verifikimin automatik të Sfidës #28 (28. CSRF)
+  csrfchallenge: ['csrfchallenge', 'csrf', 'cross-site request forgery'],
+  // Faza 31: Alias i sigurt për verifikimin automatik të Sfidës #29 (29. Manipulate Basket)
+  basketmanipulatechallenge: ['basketmanipulatechallenge', 'manipulate basket', 'view staff basket'],
+  // Faza 32: Alias i sigurt për verifikimin automatik të Sfidës #30 (30. Admin Registration)
+  adminregistrationchallenge: ['adminregistrationchallenge', 'admin registration'],
+};
+
 export function evaluateHttpCheckResult(params: {
   statusCode: number;
   bodyText: string;
@@ -264,10 +306,11 @@ export function evaluateHttpCheckResult(params: {
       const solvedItems = list.filter((c: any) => c && c.solved === true);
       if (cfg.juiceShopChallengeKey) {
         const keyLower = cfg.juiceShopChallengeKey.trim().toLowerCase();
+        const acceptedSet = new Set(JUICE_SHOP_KEY_ALIASES[keyLower] || [keyLower]);
         const hit = solvedItems.find(
           (c: any) =>
-            String(c.key || '').toLowerCase() === keyLower ||
-            String(c.name || '').toLowerCase() === keyLower
+            acceptedSet.has(String(c.key || '').trim().toLowerCase()) ||
+            acceptedSet.has(String(c.name || '').trim().toLowerCase())
         );
         if (hit) {
           return {
@@ -314,9 +357,10 @@ export function evaluateHttpCheckResult(params: {
       const parsed = JSON.parse(bodyText);
       const actual = getNestedValue(parsed, cfg.jsonPath);
       if (actual === undefined || actual === null) {
+        // Anti-Spoiler: mos ekspozoni emrin e fushës JSON të verifikuesit te studenti.
         return {
           passed: false,
-          reason: `Fusha JSON "${cfg.jsonPath}" mungon në përgjigje.`,
+          reason: 'Kushti i verifikimit nuk u plotësua ende.',
           proofLabel: 'AUTO:JSON_MISSING',
         };
       }
@@ -324,19 +368,20 @@ export function evaluateHttpCheckResult(params: {
       if (String(actual).trim().toLowerCase() === expected.toLowerCase()) {
         return {
           passed: true,
-          reason: `Verifikimi JSON kaloi (${cfg.jsonPath} = ${String(actual)}).`,
+          // Anti-Spoiler: mesazh gjenerik edhe në sukses që të mos zbulohet struktura e brendshme e verifikuesit.
+          reason: 'Kushti i verifikimit u plotësua me sukses.',
           proofLabel: `AUTO:HTTP:${cfg.jsonPath}=${String(actual)}`,
         };
       }
       return {
         passed: false,
-        reason: `Vlera për "${cfg.jsonPath}" është "${String(actual)}" (pritej "${expected}").`,
+        reason: 'Kushti i verifikimit nuk u plotësua ende.',
         proofLabel: 'AUTO:MISMATCH',
       };
     } catch {
       return {
         passed: false,
-        reason: 'Përgjigjja nga lab-i nuk është JSON i vlefshëm.',
+        reason: 'Përgjigjja nga lab-i nuk është e vlefshme për verifikim.',
         proofLabel: 'AUTO:NOT_JSON',
       };
     }
@@ -346,13 +391,14 @@ export function evaluateHttpCheckResult(params: {
     if (bodyText.includes(cfg.bodyContains)) {
       return {
         passed: true,
-        reason: `U gjet sinjali i verifikimit ("${cfg.bodyContains}") te shërbimi i lab-it.`,
+        // Anti-Spoiler: mos e shfaqni vlerën e cfg.bodyContains as në mesazhin e suksesit.
+        reason: 'Kushti i verifikimit u plotësua me sukses.',
         proofLabel: `AUTO:HTTP_MATCH`,
       };
     }
     return {
       passed: false,
-      reason: `Shërbimi nuk ktheu ende tekstin e pritur ("${cfg.bodyContains}").`,
+      reason: 'Kushti i verifikimit nuk u plotësua ende.',
       proofLabel: 'AUTO:BODY_MISMATCH',
     };
   }
@@ -362,4 +408,162 @@ export function evaluateHttpCheckResult(params: {
     reason: `Kontrolli HTTP ${cfg.path || '/'} ktheu HTTP ${statusCode}.`,
     proofLabel: `AUTO:HTTP_${statusCode}`,
   };
+}
+
+export function safeCompareStrings(a: string, b: string, caseSensitive: boolean): boolean {
+  const left = caseSensitive ? a : a.toLowerCase();
+  const right = caseSensitive ? b : b.toLowerCase();
+  const bufA = Buffer.from(left, 'utf8');
+  const bufB = Buffer.from(right, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+export type FlagAntiCheatBlockCode =
+  | 'STOLEN_DYNAMIC_FLAG'
+  | 'UNOPENED_OR_CLOSED_DYNAMIC_FLAG'
+  | 'TEMPLATE_FLAG_WITHOUT_LAB'
+  | 'STATIC_FLAG_WITHOUT_ACTIVE_LAB';
+
+export type FlagPolicyEvaluationResult =
+  | {
+      action: 'ALLOW';
+      method: 'FLAG' | 'DYNAMIC_FLAG';
+      matchedInstanceId: string | null;
+    }
+  | {
+      action: 'BLOCK_CHEAT';
+      code: FlagAntiCheatBlockCode;
+      matchedOwnerUserId?: string;
+      matchedChallengeId?: string;
+    }
+  | {
+      action: 'REQUIRE_ACTIVE_LAB';
+      provisioning: boolean;
+    }
+  | {
+      action: 'REJECT_WRONG_FLAG';
+      staleClosedSessionMatch?: boolean;
+    }
+  | {
+      action: 'MISSING_CONFIG';
+    };
+
+export interface FlagPolicyInput {
+  submittedFlag: string;
+  dynamicFlagEnabled: boolean;
+  caseSensitive: boolean;
+  staticFlag: string | null;
+  hasActiveRunningInstance: boolean;
+  hasProvisioningInstance: boolean;
+  activeRunningInstanceId?: string | null;
+  activeRunningDynamicFlags: Array<{ id: string; dynamicFlag: string }>;
+  closedOrPreUnblockDynamicFlags: Array<{ id: string; dynamicFlag: string }>;
+  otherUsersDynamicFlags: Array<{
+    id: string;
+    userId: string;
+    challengeId: string;
+    dynamicFlag: string;
+  }>;
+}
+
+/**
+ * Evaluates flag submissions against active-lab and flag-sharing anti-cheat rules.
+ * Regular users must have an active RUNNING instance for the target challenge and
+ * may never submit another student's dynamic flag or an unstarted/closed session flag.
+ */
+export function evaluateFlagAntiCheatPolicy(input: FlagPolicyInput): FlagPolicyEvaluationResult {
+  const {
+    submittedFlag,
+    dynamicFlagEnabled,
+    caseSensitive,
+    staticFlag,
+    hasActiveRunningInstance,
+    hasProvisioningInstance,
+    activeRunningInstanceId,
+    activeRunningDynamicFlags,
+    closedOrPreUnblockDynamicFlags,
+    otherUsersDynamicFlags,
+  } = input;
+
+  if (dynamicFlagEnabled) {
+    for (const inst of activeRunningDynamicFlags) {
+      if (inst.dynamicFlag && safeCompareStrings(submittedFlag, inst.dynamicFlag, caseSensitive)) {
+        return {
+          action: 'ALLOW',
+          method: 'DYNAMIC_FLAG',
+          matchedInstanceId: inst.id,
+        };
+      }
+    }
+
+    for (const other of otherUsersDynamicFlags) {
+      if (other.dynamicFlag && safeCompareStrings(submittedFlag, other.dynamicFlag, caseSensitive)) {
+        return {
+          action: 'BLOCK_CHEAT',
+          code: 'STOLEN_DYNAMIC_FLAG',
+          matchedOwnerUserId: other.userId,
+          matchedChallengeId: other.challengeId,
+        };
+      }
+    }
+
+    for (const oldInst of closedOrPreUnblockDynamicFlags) {
+      if (oldInst.dynamicFlag && safeCompareStrings(submittedFlag, oldInst.dynamicFlag, caseSensitive)) {
+        if (!hasActiveRunningInstance) {
+          return {
+            action: 'BLOCK_CHEAT',
+            code: 'UNOPENED_OR_CLOSED_DYNAMIC_FLAG',
+          };
+        }
+        return {
+          action: 'REJECT_WRONG_FLAG',
+          staleClosedSessionMatch: true,
+        };
+      }
+    }
+
+    if (staticFlag && !hasActiveRunningInstance && safeCompareStrings(submittedFlag, staticFlag, caseSensitive)) {
+      return {
+        action: 'BLOCK_CHEAT',
+        code: 'TEMPLATE_FLAG_WITHOUT_LAB',
+      };
+    }
+
+    if (!hasActiveRunningInstance) {
+      return {
+        action: 'REQUIRE_ACTIVE_LAB',
+        provisioning: hasProvisioningInstance,
+      };
+    }
+
+    return { action: 'REJECT_WRONG_FLAG' };
+  }
+
+  if (!staticFlag) {
+    return { action: 'MISSING_CONFIG' };
+  }
+
+  if (safeCompareStrings(submittedFlag, staticFlag, caseSensitive)) {
+    if (!hasActiveRunningInstance) {
+      return {
+        action: 'BLOCK_CHEAT',
+        code: 'STATIC_FLAG_WITHOUT_ACTIVE_LAB',
+      };
+    }
+    return {
+      action: 'ALLOW',
+      method: 'FLAG',
+      matchedInstanceId: activeRunningInstanceId ?? null,
+    };
+  }
+
+  if (!hasActiveRunningInstance) {
+    return {
+      action: 'REQUIRE_ACTIVE_LAB',
+      provisioning: hasProvisioningInstance,
+    };
+  }
+
+  return { action: 'REJECT_WRONG_FLAG' };
 }

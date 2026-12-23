@@ -2,7 +2,6 @@ import { randomBytes } from 'node:crypto';
 import { Request, Response } from 'express';
 import { ChallengeAccessStatus, InstanceStatus, ReviewStatus } from '@prisma/client';
 import { prisma } from '../lib/prisma';
-import { dockerService } from '../services/docker.service';
 import { challengeHostService } from '../services/challenge-host.service';
 import { nodePlacementService } from '../services/node-placement.service';
 import { provisionTracker } from '../services/provision-tracker.service';
@@ -10,11 +9,16 @@ import { labProxyService } from '../services/lab-proxy.service';
 import { waitForBackendTargetReady } from '../services/readiness.service';
 import { config } from '../config';
 import { canUserAccessChallenge } from '../lib/difficulty';
-import { TEAM_LABELS_SQ } from '../lib/teams';
+import { canUserAccessTeamChallenge, TEAM_LABELS_SQ } from '../lib/teams';
+import {
+  getUserLessonUnlockStatus,
+  resolveChallengeLessonGate,
+} from '../services/lessons-unlock.service';
 import { generateDynamicFlag } from '../lib/challenge-verification';
 import { runAutoCheckForInstance } from '../services/verification.service';
 import { auditLog } from '../lib/audit-log';
 import { setLabSessionCookie } from '../lib/lab-session';
+import { acquireDistributedLock } from '../lib/redis';
 
 const ACTIVE_STATUSES: InstanceStatus[] = [InstanceStatus.PROVISIONING, InstanceStatus.RUNNING];
 const MAX_INSTANCE_EXTENSIONS = 2;
@@ -149,8 +153,13 @@ export const getPlacementRecommendation = async (req: Request, res: Response): P
   }
 
   try {
-    const decision = await nodePlacementService.evaluateAndAssignUserNode(req.user.id);
-    if (req.user.role !== 'ADMIN') {
+    const [decision, dbUser] = await Promise.all([
+      nodePlacementService.evaluateAndAssignUserNode(req.user.id),
+      req.user.role === 'ADMIN'
+        ? prisma.user.findUnique({ where: { id: req.user.id }, select: { role: true } })
+        : Promise.resolve(null),
+    ]);
+    if (dbUser?.role !== 'ADMIN') {
       res.status(200).json({
         recommendedNode: 'auto',
         reason: 'Cluster placement managed automatically',
@@ -218,10 +227,10 @@ export const getMyInstance = async (req: Request, res: Response): Promise<void> 
       instance.containerId &&
       !instance.vmid
     ) {
-      stats = await dockerService.getContainerStats(instance.containerId);
+      stats = await challengeHostService.getDockerContainerStats(instance.containerId);
     }
 
-    let [submission, reviewRequest, challengeAccess] = await Promise.all([
+    let [submission, reviewRequest, challengeAccess, dbUser] = await Promise.all([
       prisma.submission.findUnique({
         where: {
           userId_challengeId: {
@@ -244,6 +253,10 @@ export const getMyInstance = async (req: Request, res: Response): Promise<void> 
             challengeId: instance.challengeId,
           },
         },
+      }),
+      prisma.user.findUnique({
+        where: { id: req.user.id },
+        select: { role: true },
       }),
     ]);
 
@@ -276,7 +289,7 @@ export const getMyInstance = async (req: Request, res: Response): Promise<void> 
           reviewRequest,
           access: challengeAccess,
         },
-        req.user.role
+        dbUser?.role === 'ADMIN' ? 'ADMIN' : 'USER'
       ),
       stats,
       serverNow: new Date().toISOString(),
@@ -297,6 +310,14 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
 
   if (!challengeId) {
     res.status(400).json({ error: 'Missing required field: challengeId' });
+    return;
+  }
+
+  const startLock = await acquireDistributedLock(`instance:start:${req.user.id}`, 120_000);
+  if (!startLock.acquired) {
+    res.status(409).json({
+      error: 'Një kërkesë tjetër për nisjen e laboratorit tuaj është duke u procesuar. Prisni disa sekonda.',
+    });
     return;
   }
 
@@ -323,19 +344,25 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
         createdAt: { gte: tenMinutesAgo },
       },
     });
-    if (recentLaunchCount >= 6 && req.user.role !== 'ADMIN') {
-      auditLog('INSTANCE_START_RATE_LIMIT', {
-        userId: req.user.id,
-        username: req.user.username,
-        challengeId,
-        recentLaunchCount,
-        ip: req.ip,
-      });
-      res.status(429).json({
-        error:
-          'Keni arritur limitin e nisjeve të shpeshta (max 6 herë në 10 minuta). Prisni disa minuta.',
-      });
-      return;
+    if (recentLaunchCount >= 6) {
+      const rateLimitUser =
+        req.user.role === 'ADMIN'
+          ? await prisma.user.findUnique({ where: { id: req.user.id }, select: { role: true } })
+          : null;
+      if (rateLimitUser?.role !== 'ADMIN') {
+        auditLog('INSTANCE_START_RATE_LIMIT', {
+          userId: req.user.id,
+          username: req.user.username,
+          challengeId,
+          recentLaunchCount,
+          ip: req.ip,
+        });
+        res.status(429).json({
+          error:
+            'Keni arritur limitin e nisjeve të shpeshta (max 6 herë në 10 minuta). Prisni disa minuta.',
+        });
+        return;
+      }
     }
 
     const requestedAt = new Date();
@@ -346,7 +373,7 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
         }),
         prisma.user.findUnique({
           where: { id: req.user.id },
-          select: { level: true, role: true, team: true },
+          select: { level: true, role: true, team: true, isTester: true },
         }),
         prisma.instance.count({
           where: { userId: req.user.id, challengeId },
@@ -379,7 +406,7 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
     if (challengeAccess?.status === ChallengeAccessStatus.BLOCKED) {
       res.status(403).json({
         error:
-          'Kjo sfidë është e BLLOKUAR për tentativë mashtrimi (0 pikë). Vetëm administratori mund ta zhbllokojë duke aplikuar penalizim.',
+          'Kjo sfidë është e BLLOKUAR për tentativë mashtrimi (0 pikë). Administratori është njoftuar dhe vendos nëse do ta zhbllokojë ose të heqë pikë.',
       });
       return;
     }
@@ -399,21 +426,48 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
       return;
     }
 
-    const userRole = dbUser?.role ?? req.user.role;
+    const userRole = dbUser?.role === 'ADMIN' ? 'ADMIN' : 'USER';
     const userLevel = dbUser?.level ?? 'Easy';
     const userTeam = dbUser?.team ?? null;
-    if (!canUserAccessChallenge(userRole, userLevel, challenge.difficulty)) {
+    const userIsTester = Boolean(dbUser?.isTester || req.user.isTester);
+    if (!canUserAccessChallenge(userRole, userLevel, challenge.difficulty, userIsTester)) {
       res.status(403).json({
         error: `Kjo sfidë kërkon kategorinë "${challenge.difficulty}". Kategoria juaj aktuale është "${userLevel}".`,
       });
       return;
     }
 
-    if (challenge.targetTeam && userRole !== 'ADMIN' && userTeam !== challenge.targetTeam) {
+    if (!canUserAccessTeamChallenge(userRole, userTeam, challenge.targetTeam)) {
       res.status(403).json({
-        error: `Kjo sfidë është e dedikuar vetëm për ${TEAM_LABELS_SQ[challenge.targetTeam]}.`,
+        error: `Kjo sfidë është e dedikuar vetëm për ${TEAM_LABELS_SQ[challenge.targetTeam!]} (ose Purple Team).`,
       });
       return;
+    }
+
+    // Kontrollon nëse studenti ka kaluar mbi 75% të mësimit përkatës (ADMIN & CTFTester e anashkalojnë;
+    // fail-open nëse CT 106 nuk është përkohësisht i arritshëm).
+    if (userRole !== 'ADMIN' && !userIsTester) {
+      const unlockItems = await getUserLessonUnlockStatus({
+        userId: req.user.id,
+        level: userLevel,
+        team: userTeam,
+        isAdmin: false,
+        isTester: false,
+      });
+      const gate = resolveChallengeLessonGate({
+        challengeSlug: challenge.slug,
+        challengeCategory: challenge.category,
+        unlockItems,
+        bypassLock: false,
+      });
+      if (gate.isLockedByLesson) {
+        res.status(403).json({
+          error: `Për të hapur këtë sfidë duhet të kaloni mbi 75% të mësimit "${gate.requiredLessonTitle}" (aktualisht ${gate.lessonProgressPercent ?? 0}%).`,
+          requiredLessonId: gate.requiredLessonId,
+          lessonProgressPercent: gate.lessonProgressPercent,
+        });
+        return;
+      }
     }
 
     const runtimeType = challenge.runtimeType || 'PROXMOX_CT';
@@ -445,17 +499,32 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
       `[InstanceController] Node placement for user ${req.user.username} -> ${placement.recommendedNode} (${placement.source}: ${placement.reason})`
     );
 
-    const verifyToken = randomBytes(16).toString('hex');
+    const isWebhookChallenge =
+      challenge.verificationType === 'AUTO_CHECK' &&
+      String(challenge.autoCheckType || '').toUpperCase() === 'WEBHOOK';
+    const verifyToken = isWebhookChallenge ? randomBytes(16).toString('hex') : null;
     const generatedDynamicFlag = challenge.dynamicFlag
       ? generateDynamicFlag(challenge.flag, req.user.username)
       : null;
 
     const envVars: Record<string, string> = {
-      CTF_VERIFY_TOKEN: verifyToken,
-      CTF_WEBHOOK_URL: `${config.coreBackendInternalUrl}/api/verify/webhook`,
       CTF_USER_NAME: req.user.username,
       CTF_CHALLENGE_SLUG: challenge.slug,
     };
+    const dockerImageLower = String(challenge.dockerImage || '').toLowerCase();
+    const challengeSlugLower = String(challenge.slug || '').toLowerCase();
+    // Force explicit CASINO_MODE for JWTCasino images so even renamed Admin challenges boot in the right Red/SOC mode
+    if (dockerImageLower.includes('jwt-casino')) {
+      const isBlueMode =
+        challenge.targetTeam === 'BLUE' ||
+        challengeSlugLower.includes('blue') ||
+        challengeSlugLower.includes('soc');
+      envVars.CASINO_MODE = isBlueMode ? 'blue' : 'red';
+    }
+    if (isWebhookChallenge && verifyToken) {
+      envVars.CTF_VERIFY_TOKEN = verifyToken;
+      envVars.CTF_WEBHOOK_URL = `${config.coreBackendInternalUrl}/api/verify/webhook`;
+    }
     if (generatedDynamicFlag) {
       envVars.CTF_FLAG = generatedDynamicFlag;
     }
@@ -491,33 +560,47 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
       // Generous 90-minute provisional TTL while cloning; resets to full lab TTL once RUNNING
       const provisionalExpiresAt = new Date(requestedAt.getTime() + 90 * 60 * 1000);
 
-      const instance = await prisma.instance.create({
-        data: {
-          userId: req.user.id,
-          challengeId: challenge.id,
-          vmid: init.vmid,
-          lastVmid: init.vmid,
-          proxmoxNode: init.proxmoxNode,
-          connectionUrl: init.stage,
-          containerId: init.containerId,
-          containerName: init.containerName,
-          subdomain: init.subdomain,
-          hostUrl: `provisioning://${init.jobId}`,
-          remoteNodeIp: `${init.proxmoxNode}.ctf.local`,
-          internalPort: init.internalPort || challenge.internalPort,
-          status: InstanceStatus.PROVISIONING,
-          attemptNumber,
-          extensionsCount: 0,
-          dynamicFlag: generatedDynamicFlag,
-          verifyToken,
-          createdAt: requestedAt,
-          startedAt: null,
-          expiresAt: provisionalExpiresAt,
-        },
-        include: {
-          challenge: { select: CHALLENGE_SELECT },
-        },
-      });
+      const instance = await prisma.instance
+        .create({
+          data: {
+            userId: req.user.id,
+            challengeId: challenge.id,
+            vmid: init.vmid,
+            lastVmid: init.vmid,
+            proxmoxNode: init.proxmoxNode,
+            connectionUrl: init.stage,
+            containerId: init.containerId,
+            containerName: init.containerName,
+            subdomain: init.subdomain,
+            hostUrl: `provisioning://${init.jobId}`,
+            remoteNodeIp: `${init.proxmoxNode}.ctf.local`,
+            internalPort: init.internalPort || challenge.internalPort,
+            status: InstanceStatus.PROVISIONING,
+            attemptNumber,
+            extensionsCount: 0,
+            dynamicFlag: generatedDynamicFlag,
+            verifyToken,
+            createdAt: requestedAt,
+            startedAt: null,
+            expiresAt: provisionalExpiresAt,
+          },
+          include: {
+            challenge: { select: CHALLENGE_SELECT },
+          },
+        })
+        .catch(async (dbErr) => {
+          await challengeHostService.cancelProvisionJob(init.jobId).catch(() => null);
+          await challengeHostService
+            .deprovision({
+              vmid: init.vmid,
+              proxmoxNode: init.proxmoxNode,
+              runtimeType,
+              containerId: init.containerId,
+              containerName: init.containerName,
+            })
+            .catch(() => null);
+          throw dbErr;
+        });
 
       const [existingSub, existingReview] = await Promise.all([
         prisma.submission.findUnique({
@@ -530,6 +613,7 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
       ]);
 
       setLabSessionCookie(req, res);
+      labProxyService.invalidateCache();
       auditLog('INSTANCE_STARTED', {
         userId: req.user.id,
         username: req.user.username,
@@ -540,7 +624,7 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
         ip: req.ip,
       });
       provisionTracker.startTracking(instance.id, init.jobId);
-      const effectiveRole = dbUser?.role ?? req.user.role;
+      const effectiveRole = dbUser?.role === 'ADMIN' ? 'ADMIN' : 'USER';
       res.status(202).json({
         instance: enrichInstancePayload(
           instance,
@@ -578,34 +662,47 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
     const readyAt = new Date();
     const expiresAt = new Date(readyAt.getTime() + config.instanceTtlMinutes * 60 * 1000);
 
-    const instance = await prisma.instance.create({
-      data: {
-        userId: req.user.id,
-        challengeId: challenge.id,
-        vmid: spawnResult.vmid ?? undefined,
-        lastVmid: spawnResult.vmid ?? null,
-        proxmoxNode: spawnResult.proxmoxNode ?? undefined,
-        ipAddress: spawnResult.ipAddress ?? undefined,
-        connectionUrl: spawnResult.connectionUrl ?? spawnResult.hostUrl,
-        containerId: resolvedContainerId ?? undefined,
-        containerName: spawnResult.containerName,
-        subdomain: spawnResult.subdomain,
-        hostUrl: spawnResult.hostUrl,
-        remoteNodeIp: remoteIp,
-        internalPort: resolvedPort,
-        status: InstanceStatus.RUNNING,
-        attemptNumber,
-        extensionsCount: 0,
-        dynamicFlag: generatedDynamicFlag,
-        verifyToken,
-        createdAt: requestedAt,
-        startedAt: readyAt,
-        expiresAt,
-      },
-      include: {
-        challenge: { select: CHALLENGE_SELECT },
-      },
-    });
+    const instance = await prisma.instance
+      .create({
+        data: {
+          userId: req.user.id,
+          challengeId: challenge.id,
+          vmid: spawnResult.vmid ?? undefined,
+          lastVmid: spawnResult.vmid ?? null,
+          proxmoxNode: spawnResult.proxmoxNode ?? undefined,
+          ipAddress: spawnResult.ipAddress ?? undefined,
+          connectionUrl: spawnResult.connectionUrl ?? spawnResult.hostUrl,
+          containerId: resolvedContainerId ?? undefined,
+          containerName: spawnResult.containerName,
+          subdomain: spawnResult.subdomain,
+          hostUrl: spawnResult.hostUrl,
+          remoteNodeIp: remoteIp,
+          internalPort: resolvedPort,
+          status: InstanceStatus.RUNNING,
+          attemptNumber,
+          extensionsCount: 0,
+          dynamicFlag: generatedDynamicFlag,
+          verifyToken,
+          createdAt: requestedAt,
+          startedAt: readyAt,
+          expiresAt,
+        },
+        include: {
+          challenge: { select: CHALLENGE_SELECT },
+        },
+      })
+      .catch(async (dbErr) => {
+        await challengeHostService
+          .deprovision({
+            vmid: spawnResult.vmid,
+            proxmoxNode: spawnResult.proxmoxNode,
+            runtimeType,
+            containerId: resolvedContainerId,
+            containerName: spawnResult.containerName,
+          })
+          .catch(() => null);
+        throw dbErr;
+      });
 
     const [existingSub, existingReview] = await Promise.all([
       prisma.submission.findUnique({
@@ -618,6 +715,7 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
     ]);
 
     setLabSessionCookie(req, res);
+    labProxyService.invalidateCache();
     auditLog('INSTANCE_STARTED', {
       userId: req.user.id,
       username: req.user.username,
@@ -627,7 +725,7 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
       mode: 'SYNC_DOCKER',
       ip: req.ip,
     });
-    const effectiveRole = dbUser?.role ?? req.user.role;
+    const effectiveRole = dbUser?.role === 'ADMIN' ? 'ADMIN' : 'USER';
     res.status(201).json({
       instance: enrichInstancePayload(
         instance,
@@ -645,12 +743,22 @@ export const startMyInstance = async (req: Request, res: Response): Promise<void
   } catch (err: any) {
     console.error('[InstanceController] startMyInstance error:', err);
     res.status(500).json({ error: 'Failed to start instance', details: err?.message });
+  } finally {
+    await startLock.release();
   }
 };
 
 export const stopMyInstance = async (req: Request, res: Response): Promise<void> => {
   if (!req.user) {
     res.status(401).json({ error: 'Not authenticated' });
+    return;
+  }
+
+  const stopLock = await acquireDistributedLock(`instance:stop:${req.user.id}`, 25_000);
+  if (!stopLock.acquired) {
+    res.status(409).json({
+      error: 'Një veprim tjetër për ndalimin e laboratorit është duke u procesuar. Prisni një moment.',
+    });
     return;
   }
 
@@ -686,6 +794,7 @@ export const stopMyInstance = async (req: Request, res: Response): Promise<void>
     });
 
     const stoppedAt = new Date();
+    let deprovisionError: any = null;
     try {
       await challengeHostService.deprovision({
         vmid: instance.vmid,
@@ -694,21 +803,41 @@ export const stopMyInstance = async (req: Request, res: Response): Promise<void>
         containerId: instance.containerId,
         containerName: instance.containerName,
       });
-    } finally {
+    } catch (err) {
+      deprovisionError = err;
+    }
+
+    if (deprovisionError) {
+      // Preserve vmid/containerId so cleanup worker can retry destroying the leaked runtime
       await prisma.instance
         .update({
           where: { id: instance.id },
           data: {
-            status: InstanceStatus.STOPPED,
+            status: InstanceStatus.FAILED,
             stoppedAt,
-            stopReason: wasProvisioning ? 'USER_CANCELLED' : 'USER_STOPPED',
+            stopReason: 'CLEANUP_FAILED',
             lastVmid: instance.vmid ?? instance.lastVmid ?? null,
-            vmid: null,
-            containerId: null,
           },
         })
         .catch(() => null);
+      labProxyService.invalidateCache();
+      throw deprovisionError;
     }
+
+    await prisma.instance
+      .update({
+        where: { id: instance.id },
+        data: {
+          status: InstanceStatus.STOPPED,
+          stoppedAt,
+          stopReason: wasProvisioning ? 'USER_CANCELLED' : 'USER_STOPPED',
+          lastVmid: instance.vmid ?? instance.lastVmid ?? null,
+          vmid: null,
+          containerId: null,
+        },
+      })
+      .catch(() => null);
+    labProxyService.invalidateCache();
 
     auditLog('INSTANCE_STOPPED', {
       userId: req.user.id,
@@ -727,12 +856,22 @@ export const stopMyInstance = async (req: Request, res: Response): Promise<void>
   } catch (err) {
     console.error('[InstanceController] stopMyInstance error:', err);
     res.status(500).json({ error: 'Failed to stop instance' });
+  } finally {
+    await stopLock.release();
   }
 };
 
 export const extendMyInstance = async (req: Request, res: Response): Promise<void> => {
   if (!req.user) {
     res.status(401).json({ error: 'Not authenticated' });
+    return;
+  }
+
+  const extendLock = await acquireDistributedLock(`instance:extend:${req.user.id}`, 15_000);
+  if (!extendLock.acquired) {
+    res.status(409).json({
+      error: 'Kërkesa për zgjatjen e kohës është duke u procesuar. Prisni një moment.',
+    });
     return;
   }
 
@@ -782,7 +921,7 @@ export const extendMyInstance = async (req: Request, res: Response): Promise<voi
       return;
     }
 
-    const [updated, existingSub, existingReview, challengeAccess] = await Promise.all([
+    const [updated, existingSub, existingReview, challengeAccess, dbUser] = await Promise.all([
       prisma.instance.update({
         where: { id: instance.id },
         data: {
@@ -803,6 +942,10 @@ export const extendMyInstance = async (req: Request, res: Response): Promise<voi
       prisma.challengeUserAccess.findUnique({
         where: { userId_challengeId: { userId: req.user.id, challengeId: instance.challengeId } },
       }),
+      prisma.user.findUnique({
+        where: { id: req.user.id },
+        select: { role: true },
+      }),
     ]);
 
     res.status(200).json({
@@ -814,13 +957,15 @@ export const extendMyInstance = async (req: Request, res: Response): Promise<voi
           reviewRequest: existingReview,
           access: challengeAccess,
         },
-        req.user.role
+        dbUser?.role === 'ADMIN' ? 'ADMIN' : 'USER'
       ),
       serverNow: new Date().toISOString(),
     });
   } catch (err) {
     console.error('[InstanceController] extendMyInstance error:', err);
     res.status(500).json({ error: 'Failed to extend instance' });
+  } finally {
+    await extendLock.release();
   }
 };
 
@@ -831,7 +976,7 @@ export const getMyInstanceHistory = async (req: Request, res: Response): Promise
   }
 
   try {
-    const [instances, totalAttempts] = await Promise.all([
+    const [instances, totalAttempts, dbUser] = await Promise.all([
       prisma.instance.findMany({
         where: { userId: req.user.id },
         orderBy: { createdAt: 'desc' },
@@ -854,6 +999,10 @@ export const getMyInstanceHistory = async (req: Request, res: Response): Promise
       prisma.instance.count({
         where: { userId: req.user.id },
       }),
+      prisma.user.findUnique({
+        where: { id: req.user.id },
+        select: { role: true },
+      }),
     ]);
 
     const attemptsByChallenge: Record<string, number> = {};
@@ -864,7 +1013,7 @@ export const getMyInstanceHistory = async (req: Request, res: Response): Promise
       );
     }
 
-    const isAdmin = req.user.role === 'ADMIN';
+    const isAdmin = dbUser?.role === 'ADMIN';
     const history = instances.map((inst) => ({
       id: inst.id,
       challengeId: inst.challengeId,

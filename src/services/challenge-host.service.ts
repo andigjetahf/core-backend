@@ -1,5 +1,4 @@
 import { config } from '../config';
-import { dockerService } from './docker.service';
 
 export interface ProvisionResponse {
   vmid?: number | null;
@@ -93,15 +92,15 @@ export interface ChallengeProvisionSpec {
 
 async function fetchJson<T>(
   url: string,
-  options: RequestInit & { timeoutMs?: number } = {}
+  options: RequestInit & { timeoutMs?: number; internalSecret?: string } = {}
 ): Promise<T> {
-  const { timeoutMs = 30000, ...rest } = options;
+  const { timeoutMs = 30000, internalSecret, ...rest } = options;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const mergedHeaders = new Headers(rest.headers || {});
-    if (config.challengeHostSecret) {
-      mergedHeaders.set('x-internal-secret', config.challengeHostSecret);
+    if (internalSecret) {
+      mergedHeaders.set('x-internal-secret', internalSecret);
     }
     const res = await fetch(url, { ...rest, headers: mergedHeaders, signal: controller.signal });
     const text = await res.text().catch(() => '');
@@ -131,63 +130,100 @@ async function fetchJson<T>(
 }
 
 export class ChallengeHostService {
-  private baseUrl: string;
+  /** CT 119 — Docker-only challenge execution host */
+  private dockerHostUrl: string;
+  private dockerHostSecret: string;
+  /** CT 131 — Dedicated Proxmox VE orchestrator */
+  private proxmoxUrl: string;
+  private proxmoxSecret: string;
 
   constructor() {
-    this.baseUrl = config.challengeHostUrl.replace(/\/+$/, '');
+    this.dockerHostUrl = config.challengeHostUrl.replace(/\/+$/, '');
+    this.dockerHostSecret = config.challengeHostSecret;
+    this.proxmoxUrl = config.proxmoxOrchestratorUrl.replace(/\/+$/, '');
+    this.proxmoxSecret = config.proxmoxOrchestratorSecret;
   }
 
   getBaseUrl(): string {
-    return this.baseUrl;
+    return this.dockerHostUrl;
+  }
+
+  getProxmoxBaseUrl(): string {
+    return this.proxmoxUrl;
+  }
+
+  private fetchProxmox<T>(path: string, options: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
+    return fetchJson<T>(`${this.proxmoxUrl}${path}`, {
+      ...options,
+      internalSecret: this.proxmoxSecret,
+    });
+  }
+
+  private fetchDockerHost<T>(path: string, options: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
+    return fetchJson<T>(`${this.dockerHostUrl}${path}`, {
+      ...options,
+      internalSecret: this.dockerHostSecret,
+    });
+  }
+
+  private isProxmoxTarget(params: {
+    vmid?: number | null;
+    runtimeType?: string;
+    containerId?: string | null;
+  }): boolean {
+    const rt = String(params.runtimeType || '').toUpperCase();
+    if (rt === 'PROXMOX_CT' || rt === 'PROXMOX_VM') return true;
+    const cid = String(params.containerId || '');
+    if (cid.startsWith('ct-') || cid.startsWith('vm-')) return true;
+    if (params.vmid !== null && params.vmid !== undefined && Number(params.vmid) > 0) return true;
+    return false;
   }
 
   async getDiagnostic(): Promise<any> {
     try {
-      return await fetchJson<any>(`${this.baseUrl}/api/diagnostic`, { timeoutMs: 8000 });
+      return await this.fetchProxmox<any>('/api/diagnostic', { timeoutMs: 8000 });
     } catch (err: any) {
       if (err?.response?.data && typeof err.response.data === 'object') {
         return err.response.data;
       }
       return {
         connected: false,
-        baseUrl: this.baseUrl,
-        error: `ChallengeHoste (${this.baseUrl}) unreachable: ${err?.message}`,
+        baseUrl: this.proxmoxUrl,
+        error: `Proxmox Orchestrator (${this.proxmoxUrl}) unreachable: ${err?.message}`,
       };
     }
   }
 
   async getNodeMetrics(): Promise<ProxmoxNodeTelemetry[]> {
-    const data = await fetchJson<ProxmoxNodeTelemetry[]>(
-      `${this.baseUrl}/api/nodes/metrics`,
-      { timeoutMs: 10000 }
-    );
+    const data = await this.fetchProxmox<ProxmoxNodeTelemetry[]>('/api/nodes/metrics', {
+      timeoutMs: 10000,
+    });
     return Array.isArray(data) ? data : [];
   }
 
   async getNodes(): Promise<any[]> {
-    const data = await fetchJson<any[]>(`${this.baseUrl}/api/nodes`, {
+    const data = await this.fetchProxmox<any[]>('/api/nodes', {
       timeoutMs: 10000,
     });
     return Array.isArray(data) ? data : [];
   }
 
   async getTemplates(): Promise<any[]> {
-    const data = await fetchJson<any[]>(`${this.baseUrl}/api/templates`, {
+    const data = await this.fetchProxmox<any[]>('/api/templates', {
       timeoutMs: 12000,
     });
     return Array.isArray(data) ? data : [];
   }
 
   async getStorages(): Promise<any[]> {
-    const data = await fetchJson<any[]>(`${this.baseUrl}/api/storages`, {
+    const data = await this.fetchProxmox<any[]>('/api/storages', {
       timeoutMs: 10000,
     });
     return Array.isArray(data) ? data : [];
   }
 
   /**
-   * Starts Proxmox provisioning asynchronously on ChallengeHoste (~1-3s response).
-   * Safe for slow/low-performance Proxmox servers taking 25+ minutes to clone.
+   * Starts Proxmox provisioning asynchronously on CT 131 (proxmox-orchestrator).
    */
   async startProvisionAsync(
     userId: string,
@@ -196,9 +232,9 @@ export class ChallengeHostService {
   ): Promise<AsyncProvisionInitResponse> {
     try {
       console.log(
-        `[ChallengeHostService] Starting async Proxmox provision (${this.baseUrl}) -> Node: ${challenge.proxmoxNode}, Runtime: ${challenge.runtimeType}...`
+        `[ChallengeHostService] Routing async Proxmox provision -> CT 131 (${this.proxmoxUrl}), Node: ${challenge.proxmoxNode}, Runtime: ${challenge.runtimeType}...`
       );
-      return await fetchJson<AsyncProvisionInitResponse>(`${this.baseUrl}/api/provision/async`, {
+      return await this.fetchProxmox<AsyncProvisionInitResponse>('/api/provision/async', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId, username, challenge, envVars: challenge.envVars }),
@@ -209,15 +245,16 @@ export class ChallengeHostService {
         (typeof err?.response?.data === 'object' &&
           (err.response.data.details || err.response.data.error)) ||
         err?.message;
-      throw new Error(`ChallengeHoste provisioning error: ${detail}`);
+      throw new Error(`Proxmox Orchestrator (CT 131) provisioning error: ${detail}`);
     }
   }
 
   async getProvisionJobStatus(jobId: string): Promise<ProvisionJobStatus | null> {
     try {
-      return await fetchJson<ProvisionJobStatus>(`${this.baseUrl}/api/provision/jobs/${encodeURIComponent(jobId)}`, {
-        timeoutMs: 10000,
-      });
+      return await this.fetchProxmox<ProvisionJobStatus>(
+        `/api/provision/jobs/${encodeURIComponent(jobId)}`,
+        { timeoutMs: 10000 }
+      );
     } catch (err: any) {
       if (err?.response?.status === 404) {
         return null;
@@ -227,7 +264,7 @@ export class ChallengeHostService {
   }
 
   async cancelProvisionJob(jobId: string): Promise<void> {
-    await fetchJson<any>(`${this.baseUrl}/api/provision/cancel/${encodeURIComponent(jobId)}`, {
+    await this.fetchProxmox<any>(`/api/provision/cancel/${encodeURIComponent(jobId)}`, {
       method: 'POST',
       timeoutMs: 10000,
     }).catch(() => null);
@@ -235,7 +272,7 @@ export class ChallengeHostService {
 
   async getGuestStatus(vmid: number): Promise<GuestRuntimeState | null> {
     try {
-      return await fetchJson<GuestRuntimeState>(`${this.baseUrl}/api/guests/${vmid}/status`, {
+      return await this.fetchProxmox<GuestRuntimeState>(`/api/guests/${vmid}/status`, {
         timeoutMs: 12000,
       });
     } catch {
@@ -252,7 +289,7 @@ export class ChallengeHostService {
     haEnabled: boolean;
   } | null> {
     try {
-      return await fetchJson<any>(`${this.baseUrl}/api/guests/${vmid}/ensure-start-ha`, {
+      return await this.fetchProxmox<any>(`/api/guests/${vmid}/ensure-start-ha`, {
         method: 'POST',
         timeoutMs: 90000,
       });
@@ -262,58 +299,53 @@ export class ChallengeHostService {
   }
 
   /**
-   * Synchronous provisioning (used for fast DOCKER runtime).
+   * Synchronous provisioning:
+   * - DOCKER -> CT 119 (challenge-host)
+   * - PROXMOX_CT / PROXMOX_VM -> CT 131 (proxmox-orchestrator)
    */
   async provision(
     userId: string,
     username: string,
     challenge: ChallengeProvisionSpec
   ): Promise<ProvisionResponse> {
+    const isProxmox = this.isProxmoxTarget({ runtimeType: challenge.runtimeType });
+    if (isProxmox) {
+      try {
+        console.log(
+          `[ChallengeHostService] Routing sync Proxmox provision -> CT 131 (${this.proxmoxUrl}), Runtime: ${challenge.runtimeType}...`
+        );
+        return await this.fetchProxmox<ProvisionResponse>('/api/provision', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId, username, challenge, envVars: challenge.envVars }),
+          timeoutMs: 115000,
+        });
+      } catch (err: any) {
+        const detail =
+          (typeof err?.response?.data === 'object' &&
+            (err.response.data.details || err.response.data.error)) ||
+          err?.message;
+        throw new Error(`Proxmox Orchestrator (CT 131) provisioning error: ${detail}`);
+      }
+    }
+
     try {
       console.log(
-        `[ChallengeHostService] Forwarding sync provision request to ChallengeHoste (${this.baseUrl}) -> Runtime: ${challenge.runtimeType}...`
+        `[ChallengeHostService] Routing DOCKER provision -> CT 119 (${this.dockerHostUrl})...`
       );
-
-      return await fetchJson<ProvisionResponse>(`${this.baseUrl}/api/provision`, {
+      return await this.fetchDockerHost<ProvisionResponse>('/api/provision', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId, username, challenge, envVars: challenge.envVars }),
         timeoutMs: 115000,
       });
     } catch (err: any) {
-      const isPureDocker = !challenge.runtimeType || challenge.runtimeType === 'DOCKER';
-      if (isPureDocker && challenge.dockerImage) {
-        console.warn(
-          `[ChallengeHostService] ChallengeHoste unavailable for DOCKER runtime (${err?.message}). Falling back to direct VM5 Docker socket...`
-        );
-        const fallback = await dockerService.spawnInstance(
-          userId,
-          username,
-          challenge.id,
-          challenge.dockerImage,
-          challenge.internalPort,
-          challenge.envVars
-        );
-
-        return {
-          vmid: null,
-          proxmoxNode: null,
-          ipAddress: '192.168.200.15',
-          hostUrl: fallback.hostUrl,
-          connectionUrl: fallback.hostUrl,
-          containerId: fallback.containerId,
-          containerName: fallback.containerName,
-          subdomain: fallback.subdomain,
-          internalPort: fallback.hostPort,
-          runtimeType: 'DOCKER',
-        };
-      }
-
+      // Vala C: nuk ka fallback direkt në Docker socket (TCP:2375); çdo kontejner menaxhohet vetëm nga CT 119.
       const detail =
         (typeof err?.response?.data === 'object' &&
           (err.response.data.details || err.response.data.error)) ||
         err?.message;
-      throw new Error(`ChallengeHoste provisioning error: ${detail}`);
+      throw new Error(`ChallengeHost (CT 119) provisioning error: ${detail}`);
     }
   }
 
@@ -324,8 +356,26 @@ export class ChallengeHostService {
     containerId?: string | null;
     containerName?: string | null;
   }): Promise<void> {
+    const isProxmox = this.isProxmoxTarget(params);
+    if (isProxmox) {
+      try {
+        await this.fetchProxmox<any>('/api/deprovision', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+          timeoutMs: 90000,
+        });
+      } catch (err: any) {
+        console.warn(
+          `[ChallengeHostService] Deprovision call to CT 131 failed: ${err?.message}`
+        );
+        throw err;
+      }
+      return;
+    }
+
     try {
-      await fetchJson<any>(`${this.baseUrl}/api/deprovision`, {
+      await this.fetchDockerHost<any>('/api/deprovision', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
@@ -333,15 +383,27 @@ export class ChallengeHostService {
       });
     } catch (err: any) {
       console.warn(
-        `[ChallengeHostService] Deprovision call to ChallengeHoste failed: ${err?.message}`
+        `[ChallengeHostService] Deprovision call to CT 119 failed: ${err?.message}`
       );
-      if (params.containerId && !params.vmid) {
-        try {
-          await dockerService.destroyInstance(params.containerId);
-        } catch {
-          // ignore secondary failure
-        }
-      }
+      throw err;
+    }
+  }
+
+  async getDockerContainerStats(containerId: string): Promise<{
+    cpuPercent: number;
+    memoryMB: number;
+    memoryLimitMB: number;
+  } | null> {
+    try {
+      return await this.fetchDockerHost<{
+        cpuPercent: number;
+        memoryMB: number;
+        memoryLimitMB: number;
+      }>(`/api/docker/${encodeURIComponent(containerId)}/stats`, {
+        timeoutMs: 5000,
+      });
+    } catch {
+      return null;
     }
   }
 
@@ -350,22 +412,15 @@ export class ChallengeHostService {
     command: string,
     timeoutMs = 10000
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-    try {
-      return await fetchJson<{ exitCode: number; stdout: string; stderr: string }>(
-        `${this.baseUrl}/api/docker/${encodeURIComponent(containerId)}/exec`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ command, timeoutMs }),
-          timeoutMs: timeoutMs + 5000,
-        }
-      );
-    } catch (err: any) {
-      if (err?.response?.status === 404 || !err?.response) {
-        return dockerService.execCommand(containerId, command, timeoutMs);
+    return this.fetchDockerHost<{ exitCode: number; stdout: string; stderr: string }>(
+      `/api/docker/${encodeURIComponent(containerId)}/exec`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command, timeoutMs }),
+        timeoutMs: timeoutMs + 5000,
       }
-      throw err;
-    }
+    );
   }
 
   async execInVm(
@@ -373,8 +428,8 @@ export class ChallengeHostService {
     command: string,
     timeoutMs = 12000
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-    return fetchJson<{ exitCode: number; stdout: string; stderr: string }>(
-      `${this.baseUrl}/api/guests/${vmid}/exec`,
+    return this.fetchProxmox<{ exitCode: number; stdout: string; stderr: string }>(
+      `/api/guests/${vmid}/exec`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

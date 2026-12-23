@@ -1,8 +1,18 @@
 import { Request, Response } from 'express';
-import { ChallengeAccessStatus, InstanceStatus, Prisma, ReviewStatus, Role, TeamType, TeamVerdictStatus } from '@prisma/client';
+import {
+  ChallengeAccessStatus,
+  InstanceStatus,
+  Prisma,
+  ReportCategory,
+  ReportStatus,
+  ReviewStatus,
+  Role,
+  TeamType,
+  TeamVerdictStatus,
+} from '@prisma/client';
 import { prisma } from '../lib/prisma';
+import { clearSlidingEvents } from '../lib/redis';
 import { isValidTeamInput, normalizeTeamType } from '../lib/teams';
-import { dockerService } from '../services/docker.service';
 import { challengeHostService } from '../services/challenge-host.service';
 import { nodePlacementService } from '../services/node-placement.service';
 import { provisionTracker } from '../services/provision-tracker.service';
@@ -20,6 +30,7 @@ import {
   sanitizeVerificationConfig,
 } from '../lib/challenge-verification';
 import {
+  computeSetTotalPointsDelta,
   getAllUsersPointsMap,
   getRankedScoreboard,
   getUserPointsTotals,
@@ -29,19 +40,20 @@ import {
   awardSubmissionAtomic,
   getChallengeAccessAndEffectivePoints,
 } from '../services/verification.service';
-import {
-  exportChallengesCsvAndSnapshot,
-  listServerSnapshots,
-  readServerSnapshot,
-} from '../services/challenge-backup.service';
+import { exportChallengesCsvAndSnapshot, listServerSnapshots, readServerSnapshot } from '../services/challenge-backup.service';
+import { siaSyncService } from '../services/sia-sync.service';
+import { lessonsSyncService } from '../services/lessons-sync.service';
 import { auditLog } from '../lib/audit-log';
 
-const VALID_PREFERRED_NODES = new Set(['AUTO', 'pms1', 'pms2', 'pms3']);
 const VALID_RUNTIME_TYPES = new Set(['PROXMOX_CT', 'PROXMOX_VM', 'DOCKER']);
 const VALID_CONNECTION_TYPES = new Set(['HTTP', 'SSH', 'TCP']);
-const VALID_PROXMOX_NODES = new Set(['pms1', 'pms2', 'pms3']);
+const PROXMOX_NODE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
 const DOCKER_IMAGE_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._\-\/:@]{1,200}$/;
 const STORAGE_POOL_REGEX = /^[a-zA-Z0-9._\-]{1,64}$/;
+
+function isValidProxmoxNode(node: string): boolean {
+  return PROXMOX_NODE_NAME_REGEX.test(node);
+}
 
 function parseBoundedInt(
   val: unknown,
@@ -86,15 +98,15 @@ function validateChallengeSpecs(input: {
 
   if (input.proxmoxNode !== undefined && String(input.proxmoxNode).trim() !== '') {
     const node = String(input.proxmoxNode).trim();
-    if (!VALID_PREFERRED_NODES.has(node)) {
-      return 'proxmoxNode must be one of: AUTO, pms1, pms2, pms3';
+    if (node.toUpperCase() !== 'AUTO' && !isValidProxmoxNode(node)) {
+      return 'proxmoxNode must be AUTO or a valid Proxmox cluster node name';
     }
   }
 
   if (input.templateNode !== undefined && input.templateNode !== null && String(input.templateNode).trim() !== '') {
     const tNode = String(input.templateNode).trim();
-    if (!VALID_PROXMOX_NODES.has(tNode)) {
-      return 'templateNode must be one of: pms1, pms2, pms3';
+    if (!isValidProxmoxNode(tNode)) {
+      return 'templateNode must be a valid Proxmox cluster node name';
     }
   }
 
@@ -139,7 +151,8 @@ function parseBooleanFlag(val: unknown): boolean | undefined {
 function sanitizePreferredNode(val: unknown): string | undefined {
   if (val === undefined || val === null) return undefined;
   const trimmed = String(val).trim();
-  return VALID_PREFERRED_NODES.has(trimmed) ? trimmed : 'AUTO';
+  if (!trimmed || trimmed.toUpperCase() === 'AUTO') return 'AUTO';
+  return isValidProxmoxNode(trimmed) ? trimmed : 'AUTO';
 }
 
 export const getOverview = async (_req: Request, res: Response): Promise<void> => {
@@ -275,7 +288,7 @@ export const listAllInstances = async (_req: Request, res: Response): Promise<vo
           instance.containerId &&
           !instance.vmid
         ) {
-          stats = await dockerService.getContainerStats(instance.containerId);
+          stats = await challengeHostService.getDockerContainerStats(instance.containerId);
         }
         return {
           ...labProxyService.decorateInstance(instance, instance.user?.username),
@@ -410,6 +423,15 @@ export const killInstance = async (req: Request, res: Response): Promise<void> =
       await prisma.instance.delete({
         where: { id },
       });
+      labProxyService.invalidateCache();
+      auditLog('ADMIN_INSTANCE_PURGED', {
+        adminId: req.user?.id,
+        adminUsername: req.user?.username,
+        instanceId: id,
+        targetUserId: instance.userId,
+        challengeId: instance.challengeId,
+        ip: req.ip,
+      });
       res.status(200).json({ success: true, message: 'History record deleted' });
       return;
     }
@@ -425,6 +447,16 @@ export const killInstance = async (req: Request, res: Response): Promise<void> =
         vmid: null,
         containerId: null,
       },
+    });
+    labProxyService.invalidateCache();
+
+    auditLog('ADMIN_INSTANCE_STOPPED', {
+      adminId: req.user?.id,
+      adminUsername: req.user?.username,
+      instanceId: id,
+      targetUserId: instance.userId,
+      challengeId: instance.challengeId,
+      ip: req.ip,
     });
 
     res.status(200).json({
@@ -655,6 +687,11 @@ export const deleteUser = async (req: Request, res: Response): Promise<void> => 
     }
 
     await prisma.user.delete({ where: { id } });
+    if (user.instances.length > 0) {
+      labProxyService.invalidateCache();
+    }
+    siaSyncService.notifyUserDeleted(id);
+    lessonsSyncService.notifyUserDeleted(id);
 
     res.status(200).json({ success: true, message: 'User deleted successfully' });
   } catch (err) {
@@ -682,7 +719,7 @@ export const listAdminChallenges = async (_req: Request, res: Response): Promise
       if (catCmp !== 0) return catCmp;
       const rankDiff = getDifficultyRank(a.difficulty) - getDifficultyRank(b.difficulty);
       if (rankDiff !== 0) return rankDiff;
-      return a.name.localeCompare(b.name);
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
     });
 
     const enriched = sortedChallenges.map((c) => ({
@@ -1077,6 +1114,11 @@ export const updateChallenge = async (req: Request, res: Response): Promise<void
       isEnabled: updated.isEnabled,
     });
 
+    if (updated.slug !== existing.slug || updated.name !== existing.name) {
+      siaSyncService.notifyChallengeUpdated(existing.slug, updated.slug, updated.name);
+      lessonsSyncService.notifyChallengeUpdated(existing.slug, updated.slug, updated.name);
+    }
+
     res.status(200).json({
       ...updated,
       links: normalizeChallengeLinksFromDb(updated.links),
@@ -1121,6 +1163,11 @@ export const deleteChallenge = async (req: Request, res: Response): Promise<void
     }
 
     await prisma.challenge.delete({ where: { id } });
+    if (challenge.instances.length > 0) {
+      labProxyService.invalidateCache();
+    }
+    siaSyncService.notifyChallengeDeleted(challenge.slug);
+    lessonsSyncService.notifyChallengeDeleted(challenge.slug);
 
     auditLog('ADMIN_CHALLENGE_DELETED', {
       adminId: req.user?.id,
@@ -1291,6 +1338,10 @@ export const restoreChallengesCsv = async (req: Request, res: Response): Promise
       await prisma.challenge.deleteMany({
         where: { id: { in: deleteIds } },
       });
+
+      labProxyService.invalidateCache();
+      siaSyncService.notifyChallengesDeleted(toDelete.map((d) => d.slug));
+      lessonsSyncService.notifyChallengesDeleted(toDelete.map((d) => d.slug));
     }
 
     const remainingIds = new Set(
@@ -1370,6 +1421,14 @@ export const restoreChallengesCsv = async (req: Request, res: Response): Promise
         });
       }
     });
+
+    for (const row of toUpdate) {
+      const prev = existingBySlug.get(row.slug);
+      if (prev && prev.name !== row.name) {
+        siaSyncService.notifyChallengeUpdated(row.slug, row.slug, row.name);
+        lessonsSyncService.notifyChallengeUpdated(row.slug, row.slug, row.name);
+      }
+    }
 
     res.status(200).json({
       success: true,
@@ -1549,9 +1608,10 @@ export const listVerificationRequests = async (req: Request, res: Response): Pro
 export const approveVerificationRequest = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { points, reviewerNotes } = req.body as {
+    const { points, reviewerNotes, useGameTheory } = req.body as {
       points?: number;
       reviewerNotes?: string;
+      useGameTheory?: boolean;
     };
 
     const reqRecord = await prisma.verificationRequest.findUnique({
@@ -1567,17 +1627,38 @@ export const approveVerificationRequest = async (req: Request, res: Response): P
       return;
     }
 
+    if (reqRecord.status !== ReviewStatus.PENDING) {
+      res.status(400).json({ error: 'Kjo kërkesë është shqyrtuar tashmë.' });
+      return;
+    }
+
     const accessInfo = await getChallengeAccessAndEffectivePoints(
       reqRecord.userId,
       reqRecord.challengeId,
       reqRecord.challenge.points
     );
 
+    if (accessInfo.isBlocked) {
+      res.status(409).json({
+        error:
+          'Kjo sfidë është e bllokuar nga Anti-Cheat për këtë student. Zhbllokojeni fillimisht nga skeda e bllokimeve përpara aprovimit.',
+      });
+      return;
+    }
+
+    const gt = await calculateGameTheoryScoreForUser({
+      userId: reqRecord.userId,
+      challengeId: reqRecord.challengeId,
+      basePoints: accessInfo.effectiveBasePoints,
+      originalBasePoints: reqRecord.challenge.points,
+      adminPenaltyPoints: accessInfo.penaltyPoints,
+    });
+
     const hasExplicitPoints =
       points !== undefined && !isNaN(Number(points)) && Number(points) >= 0;
-    const awardedPoints = hasExplicitPoints
-      ? Math.floor(Number(points))
-      : accessInfo.effectiveBasePoints;
+    const explicitRounded = hasExplicitPoints ? Math.floor(Number(points)) : gt.awardedPoints;
+    const shouldApplyGameTheory =
+      !hasExplicitPoints || useGameTheory === true || explicitRounded === gt.awardedPoints;
     const cleanReviewerNotes = reviewerNotes ? String(reviewerNotes).trim().slice(0, 1000) : null;
 
     const awardResult = await awardSubmissionAtomic({
@@ -1586,10 +1667,11 @@ export const approveVerificationRequest = async (req: Request, res: Response): P
       instanceId: reqRecord.instanceId,
       flagLabel: 'MANUAL:APPROVED',
       verificationMethod: 'MANUAL_APPROVED',
-      points: awardedPoints,
+      points: shouldApplyGameTheory ? accessInfo.effectiveBasePoints : explicitRounded,
       originalChallengePoints: reqRecord.challenge.points,
       adminPenaltyPoints: accessInfo.penaltyPoints,
-      useGameTheory: !hasExplicitPoints,
+      useGameTheory: shouldApplyGameTheory,
+      precomputedBreakdown: gt,
       notes: cleanReviewerNotes || reqRecord.notes,
       reviewedById: req.user?.id ?? null,
     });
@@ -1609,6 +1691,7 @@ export const approveVerificationRequest = async (req: Request, res: Response): P
       request: updatedReq,
       submission: awardResult.submission,
       pointsEarned: awardResult.pointsEarned,
+      scoreBreakdown: awardResult.scoreBreakdown,
       alreadySolved: !awardResult.created,
       message: awardResult.created
         ? `Kërkesa u aprovua dhe iu shtuan +${awardResult.pointsEarned} pikë studentit ${reqRecord.user.displayName}.`
@@ -1628,6 +1711,11 @@ export const rejectVerificationRequest = async (req: Request, res: Response): Pr
     const reqRecord = await prisma.verificationRequest.findUnique({ where: { id } });
     if (!reqRecord) {
       res.status(404).json({ error: 'Kërkesa për vlerësim nuk u gjet.' });
+      return;
+    }
+
+    if (reqRecord.status !== ReviewStatus.PENDING) {
+      res.status(400).json({ error: 'Kjo kërkesë është shqyrtuar tashmë.' });
       return;
     }
 
@@ -1656,11 +1744,12 @@ export const rejectVerificationRequest = async (req: Request, res: Response): Pr
 
 export const awardSubmissionManually = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { userId, challengeId, points, notes } = req.body as {
+    const { userId, challengeId, points, notes, useGameTheory } = req.body as {
       userId?: string;
       challengeId?: string;
       points?: number;
       notes?: string;
+      useGameTheory?: boolean;
     };
 
     if (!userId || !challengeId) {
@@ -1678,17 +1767,44 @@ export const awardSubmissionManually = async (req: Request, res: Response): Prom
       return;
     }
 
-    const resolvedPoints =
-      points !== undefined && !isNaN(Number(points)) && Number(points) >= 0
-        ? Math.floor(Number(points))
-        : challenge.points;
+    const accessInfo = await getChallengeAccessAndEffectivePoints(
+      user.id,
+      challenge.id,
+      challenge.points
+    );
+
+    if (accessInfo.isBlocked) {
+      res.status(409).json({
+        error:
+          'Kjo sfidë është e bllokuar nga Anti-Cheat për këtë student. Zhbllokojeni fillimisht përpara se të jepni pikë.',
+      });
+      return;
+    }
+
+    const gt = await calculateGameTheoryScoreForUser({
+      userId: user.id,
+      challengeId: challenge.id,
+      basePoints: accessInfo.effectiveBasePoints,
+      originalBasePoints: challenge.points,
+      adminPenaltyPoints: accessInfo.penaltyPoints,
+    });
+
+    const hasExplicitPoints =
+      points !== undefined && !isNaN(Number(points)) && Number(points) >= 0;
+    const explicitRounded = hasExplicitPoints ? Math.floor(Number(points)) : gt.awardedPoints;
+    const shouldApplyGameTheory =
+      !hasExplicitPoints || useGameTheory === true || explicitRounded === gt.awardedPoints;
 
     const award = await awardSubmissionAtomic({
       userId: user.id,
       challengeId: challenge.id,
       flagLabel: 'ADMIN:MANUAL_AWARD',
       verificationMethod: 'ADMIN_AWARDED',
-      points: resolvedPoints,
+      points: shouldApplyGameTheory ? accessInfo.effectiveBasePoints : explicitRounded,
+      originalChallengePoints: challenge.points,
+      adminPenaltyPoints: accessInfo.penaltyPoints,
+      useGameTheory: shouldApplyGameTheory,
+      precomputedBreakdown: gt,
       notes: notes ? String(notes).trim().slice(0, 1000) : 'Vlerësuar manualisht nga administratori.',
       reviewedById: req.user?.id ?? null,
     });
@@ -1704,6 +1820,7 @@ export const awardSubmissionManually = async (req: Request, res: Response): Prom
       success: true,
       submission: award.submission,
       pointsEarned: award.pointsEarned,
+      scoreBreakdown: award.scoreBreakdown,
       message: `U dhanë +${award.pointsEarned} pikë për ${user.displayName} (${challenge.name}).`,
     });
   } catch (err) {
@@ -1738,6 +1855,15 @@ export const deleteSubmission = async (req: Request, res: Response): Promise<voi
       return;
     }
     await prisma.submission.delete({ where: { id } });
+    auditLog('ADMIN_SUBMISSION_DELETED', {
+      adminId: req.user?.id,
+      adminUsername: req.user?.username,
+      submissionId: id,
+      targetUserId: existing.userId,
+      challengeId: existing.challengeId,
+      pointsRemoved: existing.points,
+      ip: req.ip,
+    });
     res.status(200).json({ success: true, message: 'Zgjidhja dhe pikët u hoqën.' });
   } catch (err) {
     console.error('[AdminController] deleteSubmission error:', err);
@@ -1855,8 +1981,7 @@ export const adjustUserTotalPoints = async (req: Request, res: Response): Promis
     } else if (resolvedMode === 'ADD') {
       deltaPoints = roundedPts;
     } else {
-      const currentRaw = currentTotals.submissionPoints + currentTotals.adjustmentPoints;
-      deltaPoints = roundedPts - currentRaw;
+      deltaPoints = computeSetTotalPointsDelta(roundedPts, currentTotals);
     }
 
     if (deltaPoints === 0) {
@@ -1914,6 +2039,14 @@ export const deletePointAdjustment = async (req: Request, res: Response): Promis
       return;
     }
     await prisma.pointAdjustment.delete({ where: { id } });
+    auditLog('ADMIN_POINT_ADJUSTMENT_DELETED', {
+      adminId: req.user?.id,
+      adminUsername: req.user?.username,
+      adjustmentId: id,
+      targetUserId: existing.userId,
+      deltaPoints: existing.deltaPoints,
+      ip: req.ip,
+    });
     res.status(200).json({ success: true, message: 'Rregullimi i pikëve u hoq.' });
   } catch (err) {
     console.error('[AdminController] deletePointAdjustment error:', err);
@@ -1974,11 +2107,18 @@ export const listChallengeBlocks = async (req: Request, res: Response): Promise<
   }
 };
 
+/**
+ * Resolves an anti-cheat block record: Admin may unblock the challenge (`UNBLOCK`, with >=0
+ * challenge penalty) or keep it sealed (`KEEP_BLOCKED`), optionally deduct total points via
+ * PointAdjustment, and mark matching internal `ANTICHEAT:*` violation alerts as RESOLVED.
+ */
 export const unblockChallengeForUser = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { penaltyPoints, reason } = req.body as {
+    const { action, penaltyPoints, deductTotalPoints, reason } = req.body as {
+      action?: 'UNBLOCK' | 'KEEP_BLOCKED';
       penaltyPoints?: number;
+      deductTotalPoints?: number;
       reason?: string;
     };
 
@@ -1995,56 +2135,129 @@ export const unblockChallengeForUser = async (req: Request, res: Response): Prom
       return;
     }
 
-    const numericPenalty = Number(penaltyPoints);
-    if (
-      penaltyPoints === undefined ||
-      isNaN(numericPenalty) ||
-      !Number.isFinite(numericPenalty) ||
-      numericPenalty < 0
-    ) {
-      res.status(400).json({ error: 'Ju lutem vendosni një penalizim të vlefshëm në pikë.' });
+    if (existing.status !== ChallengeAccessStatus.BLOCKED) {
+      res.status(400).json({ error: 'Kjo sfidë nuk është e bllokuar aktualisht.' });
+      return;
+    }
+
+    const resolvedAction = action === 'KEEP_BLOCKED' ? 'KEEP_BLOCKED' : 'UNBLOCK';
+    const numericPenalty = penaltyPoints === undefined ? 0 : Number(penaltyPoints);
+    if (isNaN(numericPenalty) || !Number.isFinite(numericPenalty) || numericPenalty < 0) {
+      res.status(400).json({ error: 'Ju lutem vendosni një penalizim të vlefshëm në pikë (>= 0).' });
+      return;
+    }
+
+    const numericTotalDeduct = deductTotalPoints === undefined ? 0 : Number(deductTotalPoints);
+    if (isNaN(numericTotalDeduct) || !Number.isFinite(numericTotalDeduct) || numericTotalDeduct < 0) {
+      res.status(400).json({ error: 'Zbritja nga pikët totale duhet të jetë numër >= 0.' });
       return;
     }
 
     const roundedPenalty = Math.floor(numericPenalty);
-    if (existing.challenge.points > 0 && roundedPenalty <= 0) {
-      res.status(400).json({
-        error: 'Për të zhbllokuar një sfidë të bllokuar për mashtrim, duhet të aplikoni një penalizim > 0 pikë.',
+    const roundedTotalDeduct = Math.floor(numericTotalDeduct);
+    const cleanNote = reason ? String(reason).trim().slice(0, 400) : '';
+    const adminName = req.user?.displayName || req.user?.username || 'Admin';
+    const now = new Date();
+
+    let updated: any;
+    let effectivePoints = 0;
+    let summaryMessage = '';
+
+    if (resolvedAction === 'KEEP_BLOCKED') {
+      const decisionText = cleanNote
+        ? `Vendim Admini (Mbetet e Bllokuar${roundedTotalDeduct > 0 ? ` · -${roundedTotalDeduct} pikë totale` : ''}): ${cleanNote}`
+        : `Vendim Admini: Sfida mbetet e bllokuar me 0 pikë${roundedTotalDeduct > 0 ? ` · -${roundedTotalDeduct} pikë totale` : ''}`;
+
+      updated = await prisma.challengeUserAccess.update({
+        where: { id },
+        data: {
+          unblockedById: req.user?.id ?? null,
+          reason: `${existing.reason || 'Bllokuar për mashtrim'} | ${decisionText}`.slice(0, 500),
+        },
+        include: {
+          user: { select: { id: true, username: true, displayName: true, email: true, level: true } },
+          challenge: {
+            select: { id: true, slug: true, name: true, category: true, difficulty: true, points: true },
+          },
+        },
       });
-      return;
+      summaryMessage = `Sfida "${existing.challenge.name}" u la e BLLOKUAR për ${existing.user.displayName}${
+        roundedTotalDeduct > 0 ? ` dhe iu zbritën -${roundedTotalDeduct} pikë nga totali.` : ' (pa hequr pikë ekstra).'
+      }`;
+    } else {
+      const totalPenalty = Math.min(existing.challenge.points, existing.penaltyPoints + roundedPenalty);
+      effectivePoints = Math.max(0, existing.challenge.points - totalPenalty);
+      const penaltyTag =
+        roundedPenalty > 0 ? `me penalizim -${roundedPenalty} pts` : 'pa penalizim te sfida (0 pts)';
+
+      updated = await prisma.challengeUserAccess.update({
+        where: { id },
+        data: {
+          status: ChallengeAccessStatus.NORMAL,
+          penaltyPoints: totalPenalty,
+          unblockedAt: now,
+          unblockedById: req.user?.id ?? null,
+          reason: cleanNote
+            ? `${existing.reason || 'Bllokuar për mashtrim'} | Zhbllokuar (${penaltyTag}): ${cleanNote}`.slice(0, 500)
+            : `${existing.reason || 'Bllokuar për mashtrim'} | Zhbllokuar ${penaltyTag}`.slice(0, 500),
+        },
+        include: {
+          user: { select: { id: true, username: true, displayName: true, email: true, level: true } },
+          challenge: {
+            select: { id: true, slug: true, name: true, category: true, difficulty: true, points: true },
+          },
+        },
+      });
+
+      await clearSlidingEvents(`wrongflag:${existing.user.id}:${existing.challenge.id}`).catch(() => null);
+      summaryMessage = `Sfida "${existing.challenge.name}" u zhbllokua për ${existing.user.displayName} ${
+        roundedPenalty > 0
+          ? `me penalizim -${roundedPenalty} pikë (pikët e reja bazë: ${effectivePoints}/${existing.challenge.points} pikë)`
+          : `pa zbritur pikë nga sfida (${effectivePoints}/${existing.challenge.points} pikë)`
+      }${roundedTotalDeduct > 0 ? ` dhe -${roundedTotalDeduct} pikë nga totali` : ''}.`;
     }
 
-    const totalPenalty = Math.min(existing.challenge.points, existing.penaltyPoints + roundedPenalty);
-    const effectivePoints = Math.max(0, existing.challenge.points - totalPenalty);
-    const cleanNote = reason ? String(reason).trim().slice(0, 400) : '';
-
-    const updated = await prisma.challengeUserAccess.update({
-      where: { id },
-      data: {
-        status: ChallengeAccessStatus.NORMAL,
-        penaltyPoints: totalPenalty,
-        unblockedAt: new Date(),
-        unblockedById: req.user?.id ?? null,
-        reason: cleanNote
-          ? `${existing.reason || 'Bllokuar për mashtrim'} | Zhbllokuar (-${roundedPenalty} pts): ${cleanNote}`.slice(0, 500)
-          : `${existing.reason || 'Bllokuar për mashtrim'} | Zhbllokuar me penalizim -${roundedPenalty} pikë`.slice(0, 500),
-      },
-      include: {
-        user: { select: { id: true, username: true, displayName: true, email: true, level: true } },
-        challenge: {
-          select: { id: true, slug: true, name: true, category: true, difficulty: true, points: true },
+    if (roundedTotalDeduct > 0) {
+      await prisma.pointAdjustment.create({
+        data: {
+          userId: existing.user.id,
+          deltaPoints: -roundedTotalDeduct,
+          reason: cleanNote
+            ? `Penalizim Anti-Cheat (${existing.challenge.name}): ${cleanNote}`.slice(0, 500)
+            : `Penalizim Anti-Cheat nga Admini për "${existing.challenge.name}"`.slice(0, 500),
+          createdById: req.user?.id ?? null,
         },
-      },
-    });
+      });
+    }
 
-    auditLog('ADMIN_CHALLENGE_UNBLOCKED', {
+    await prisma.bugReport
+      .updateMany({
+        where: {
+          userId: existing.user.id,
+          challengeId: existing.challenge.id,
+          category: ReportCategory.VIOLATION,
+          pageContext: { startsWith: 'ANTICHEAT:' },
+          status: { in: [ReportStatus.OPEN, ReportStatus.REVIEWING] },
+        },
+        data: {
+          status: ReportStatus.RESOLVED,
+          adminReply: summaryMessage.slice(0, 4000),
+          reviewedById: req.user?.id ?? null,
+          reviewedByName: adminName,
+          reviewedAt: now,
+        },
+      })
+      .catch(() => null);
+
+    auditLog('ADMIN_CHALLENGE_ANTICHEAT_DECISION', {
       adminId: req.user?.id,
       adminUsername: req.user?.username,
       accessId: id,
+      action: resolvedAction,
       targetUserId: existing.user.id,
       challengeId: existing.challenge.id,
-      penaltyAdded: roundedPenalty,
-      totalPenalty,
+      penaltyAdded: resolvedAction === 'UNBLOCK' ? roundedPenalty : 0,
+      deductTotalPoints: roundedTotalDeduct,
       effectivePoints,
     });
 
@@ -2054,10 +2267,10 @@ export const unblockChallengeForUser = async (req: Request, res: Response): Prom
         ...updated,
         effectiveBasePoints: effectivePoints,
       },
-      message: `Sfida "${existing.challenge.name}" u zhbllokua për ${existing.user.displayName} me penalizim -${roundedPenalty} pikë (pikët e reja bazë: ${effectivePoints}/${existing.challenge.points} pikë, pastaj me Teorinë e Lojërave).`,
+      message: summaryMessage,
     });
   } catch (err) {
     console.error('[AdminController] unblockChallengeForUser error:', err);
-    res.status(500).json({ error: 'Failed to unblock challenge for user' });
+    res.status(500).json({ error: 'Failed to process anti-cheat decision for challenge' });
   }
 };

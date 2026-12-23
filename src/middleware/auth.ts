@@ -44,10 +44,12 @@ export const authenticate = (req: Request, res: Response, next: NextFunction): v
   try {
     const payload = jwt.verify(token, config.jwtSharedSecret, {
       issuer: 'ctf-auth-vm1',
-    }) as JwtPayload;
+      algorithms: ['HS256'],
+    }) as JwtPayload & { action?: string };
 
     if (
       !payload ||
+      Boolean(payload.action) ||
       typeof payload.id !== 'string' ||
       !payload.id.trim() ||
       typeof payload.username !== 'string' ||

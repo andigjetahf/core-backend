@@ -5,8 +5,13 @@ import { config } from '../config';
 import { prisma } from '../lib/prisma';
 import { auditLog } from '../lib/audit-log';
 import { getMaintenanceState, invalidateMaintenanceCache } from '../lib/maintenance';
+import { setLabSessionCookie } from '../lib/lab-session';
 import { nodePlacementService } from '../services/node-placement.service';
 import { getAllUsersPointsMap } from '../lib/scoreboard';
+
+const TESTER_GROUP_DN =
+  process.env.LDAP_TESTER_GROUP_DN?.trim() ||
+  'CN=CTFTester,OU=Cyber,OU=Klube,OU=Viti,DC=harryfultz,DC=local';
 
 interface AdTesterUser {
   id: string;
@@ -63,17 +68,32 @@ async function fetchAdTestersFromAuthService(): Promise<{
 }
 
 export const getPublicSystemStatus = async (_req: Request, res: Response): Promise<void> => {
-  const state = await getMaintenanceState(true);
-  res.status(200).json({
-    maintenanceEnabled: state.maintenanceEnabled,
-    maintenanceMessage: state.maintenanceMessage,
-    updatedAt: state.maintenanceUpdatedAt,
-  });
+  try {
+    const state = await getMaintenanceState();
+    res.status(200).json({
+      maintenanceEnabled: state.maintenanceEnabled,
+      maintenanceMessage: state.maintenanceMessage,
+      updatedAt: state.maintenanceUpdatedAt,
+    });
+  } catch (err) {
+    console.error('[SystemController] getPublicSystemStatus error:', err);
+    res.status(503).json({
+      error: 'Database unavailable',
+      maintenanceEnabled: false,
+      maintenanceMessage: null,
+      updatedAt: null,
+    });
+  }
 };
 
 export const getAdminMaintenance = async (_req: Request, res: Response): Promise<void> => {
-  const state = await getMaintenanceState(true);
-  res.status(200).json(state);
+  try {
+    const state = await getMaintenanceState(true);
+    res.status(200).json(state);
+  } catch (err) {
+    console.error('[SystemController] getAdminMaintenance error:', err);
+    res.status(503).json({ error: 'Failed to retrieve maintenance setting' });
+  }
 };
 
 export const updateAdminMaintenance = async (req: Request, res: Response): Promise<void> => {
@@ -155,7 +175,10 @@ export const listTesterUsers = async (_req: Request, res: Response): Promise<voi
         if (existingByUsername) {
           await prisma.user.update({
             where: { id: existingByUsername.id },
-            data: { isTester: true },
+            data: {
+              isTester: true,
+              displayName: adUser.displayName || existingByUsername.displayName,
+            },
           });
         } else {
           await prisma.user.create({
@@ -169,6 +192,28 @@ export const listTesterUsers = async (_req: Request, res: Response): Promise<voi
             },
           });
         }
+      }
+    }
+
+    const adUserSet = new Set(adResult.testers.map((t) => t.username.toLowerCase()));
+    const adIdSet = new Set(adResult.testers.map((t) => t.id));
+    if (adResult.adReachable) {
+      const currentDbTesters = await prisma.user.findMany({
+        where: { isTester: true },
+        select: { id: true, username: true },
+      });
+      const revoked = currentDbTesters.filter(
+        (u) => !adIdSet.has(u.id) && !adUserSet.has(u.username.toLowerCase())
+      );
+      if (revoked.length > 0) {
+        await prisma.user.updateMany({
+          where: { id: { in: revoked.map((u) => u.id) } },
+          data: { isTester: false },
+        });
+        auditLog('AD_TESTER_REVOKED', {
+          revokedCount: revoked.length,
+          revokedUsernames: revoked.map((u) => u.username),
+        });
       }
     }
 
@@ -188,7 +233,6 @@ export const listTesterUsers = async (_req: Request, res: Response): Promise<voi
       getAllUsersPointsMap(),
     ]);
 
-    const adUserSet = new Set(adResult.testers.map((t) => t.username.toLowerCase()));
     const enriched = dbTesters.map((u) => {
       const totals = pointsMap.get(u.id);
       return {
@@ -212,7 +256,7 @@ export const listTesterUsers = async (_req: Request, res: Response): Promise<voi
     res.status(200).json({
       adReachable: adResult.adReachable,
       adError: adResult.adError,
-      testerGroupDn: 'CN=CTFTester,OU=Cyber,OU=Klube,OU=Viti,DC=harryfultz,DC=local',
+      testerGroupDn: TESTER_GROUP_DN,
       testers: enriched,
     });
   } catch (err) {
@@ -294,6 +338,8 @@ export const impersonateTesterUser = async (req: Request, res: Response): Promis
       targetUsername: target.username,
       ip: req.ip,
     });
+
+    setLabSessionCookie(req, res, impersonationToken);
 
     res.status(200).json({
       token: impersonationToken,

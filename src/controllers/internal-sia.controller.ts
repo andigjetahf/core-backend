@@ -2,6 +2,8 @@ import { Request, Response } from 'express';
 import { InstanceStatus } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { canUserAccessChallenge, getDifficultyRank } from '../lib/difficulty';
+import { canUserAccessTeamChallenge } from '../lib/teams';
+import { normalizeChallengeLinksFromDb } from '../lib/challenge-links';
 
 export const listSiaUsersSnapshot = async (_req: Request, res: Response): Promise<void> => {
   try {
@@ -39,12 +41,14 @@ export const listPublicChallengesForSia = async (_req: Request, res: Response): 
         description: true,
         connectionType: true,
         verificationType: true,
+        links: true,
       },
     });
 
     res.status(200).json({
       challenges: challenges.map((ch) => ({
         ...ch,
+        links: normalizeChallengeLinksFromDb(ch.links),
         isSolved: false,
       })),
     });
@@ -67,6 +71,7 @@ export const getStudentContextForSia = async (req: Request, res: Response): Prom
           role: true,
           level: true,
           team: true,
+          isTester: true,
         },
       }),
       prisma.instance.findFirst({
@@ -86,6 +91,8 @@ export const getStudentContextForSia = async (req: Request, res: Response): Prom
               description: true,
               connectionType: true,
               verificationType: true,
+              links: true,
+              manualInstructions: true,
             },
           },
         },
@@ -103,6 +110,8 @@ export const getStudentContextForSia = async (req: Request, res: Response): Prom
           targetTeam: true,
           connectionType: true,
           verificationType: true,
+          links: true,
+          manualInstructions: true,
         },
       }),
       prisma.submission.findMany({
@@ -119,8 +128,8 @@ export const getStudentContextForSia = async (req: Request, res: Response): Prom
     const solvedSet = new Set(submissions.map((s) => s.challengeId));
     const accessibleChallenges = allChallenges
       .filter((ch) => {
-        if (!canUserAccessChallenge(user.role, user.level, ch.difficulty)) return false;
-        if (ch.targetTeam && user.role !== 'ADMIN' && ch.targetTeam !== user.team) return false;
+        if (!canUserAccessChallenge(user.role, user.level, ch.difficulty, Boolean(user.isTester))) return false;
+        if (!canUserAccessTeamChallenge(user.role, user.team, ch.targetTeam)) return false;
         return true;
       })
       .sort((a, b) => getDifficultyRank(a.difficulty) - getDifficultyRank(b.difficulty))
@@ -133,6 +142,9 @@ export const getStudentContextForSia = async (req: Request, res: Response): Prom
         description: ch.description,
         connectionType: ch.connectionType,
         verificationType: ch.verificationType,
+        links: normalizeChallengeLinksFromDb(ch.links),
+        manualInstructions:
+          ch.verificationType === 'MANUAL' ? ch.manualInstructions ?? null : null,
         isSolved: solvedSet.has(ch.id),
       }));
 
@@ -154,6 +166,11 @@ export const getStudentContextForSia = async (req: Request, res: Response): Prom
             description: activeInstance.challenge.description,
             connectionType: activeInstance.challenge.connectionType,
             verificationType: activeInstance.challenge.verificationType,
+            links: normalizeChallengeLinksFromDb(activeInstance.challenge.links),
+            manualInstructions:
+              activeInstance.challenge.verificationType === 'MANUAL'
+                ? activeInstance.challenge.manualInstructions ?? null
+                : null,
           }
         : null,
       accessibleChallenges,

@@ -38,7 +38,7 @@ export const requireRole = (roles: string[]) => {
       next();
     } catch (err) {
       console.error('[rbac] Database role check failed:', (err as Error).message);
-      res.status(500).json({ error: 'Authorization check failed' });
+      res.status(503).json({ error: 'Authorization check unavailable' });
     }
   };
 };

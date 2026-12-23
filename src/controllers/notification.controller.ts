@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { NotificationSeverity, NotificationTargetType, TeamType } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { getDifficultyRank, normalizeDifficulty } from '../lib/difficulty';
-import { isValidTeamInput, normalizeTeamType } from '../lib/teams';
+import { canUserAccessTeamChallenge, isValidTeamInput, normalizeTeamType } from '../lib/teams';
 import { auditLog } from '../lib/audit-log';
 
 const VALID_TARGET_TYPES = new Set<NotificationTargetType>([
@@ -53,7 +53,7 @@ function doesNotificationMatchUser(
     case NotificationTargetType.CHALLENGE: {
       const ch = notif.targetChallenge;
       if (!ch || !ch.isEnabled) return false;
-      if (ch.targetTeam && ch.targetTeam !== user.team) return false;
+      if (!canUserAccessTeamChallenge(user.role, user.team, ch.targetTeam)) return false;
       return getDifficultyRank(user.level) >= getDifficultyRank(ch.difficulty);
     }
     default:

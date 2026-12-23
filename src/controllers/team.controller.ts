@@ -8,6 +8,7 @@ import { sanitizeVerificationConfig } from '../lib/challenge-verification';
 import {
   TEAM_LABELS_SQ,
   VALID_TEAM_TYPES,
+  canUserAccessTeamChallenge,
   computeTeamPointsSplit,
   decodeAndValidatePdfBase64,
   isValidTeamInput,
@@ -78,15 +79,10 @@ export const getMyTeamState = async (req: Request, res: Response): Promise<void>
       return;
     }
 
-    const [standings, availableChallenges] = await Promise.all([
+    const [standings, rawChallenges] = await Promise.all([
       getTeamLeaderboard(),
       prisma.challenge.findMany({
-        where: {
-          isEnabled: true,
-          ...(me.team
-            ? { OR: [{ targetTeam: null }, { targetTeam: me.team }] }
-            : { targetTeam: null }),
-        },
+        where: { isEnabled: true },
         orderBy: { name: 'asc' },
         select: {
           id: true,
@@ -99,6 +95,10 @@ export const getMyTeamState = async (req: Request, res: Response): Promise<void>
         },
       }),
     ]);
+
+    const availableChallenges = rawChallenges.filter((ch) =>
+      canUserAccessTeamChallenge(me.role, me.team, ch.targetTeam)
+    );
 
     if (!me.team) {
       res.status(200).json({
@@ -236,9 +236,9 @@ export const uploadTeamProjectPdf = async (req: Request, res: Response): Promise
         res.status(404).json({ error: 'Sfida e zgjedhur nuk u gjet.' });
         return;
       }
-      if (ch.targetTeam && ch.targetTeam !== targetTeam && me.role !== 'ADMIN') {
+      if (!canUserAccessTeamChallenge(me.role, targetTeam, ch.targetTeam)) {
         res.status(403).json({
-          error: `Kjo sfidë është e dedikuar për ${TEAM_LABELS_SQ[ch.targetTeam]}.`,
+          error: `Kjo sfidë është e dedikuar për ${TEAM_LABELS_SQ[ch.targetTeam!]} (ose Purple Team).`,
         });
         return;
       }
@@ -318,8 +318,8 @@ export const downloadTeamProjectPdf = async (req: Request, res: Response): Promi
       return;
     }
 
-    const isAdmin = me?.role === 'ADMIN' || req.user.role === 'ADMIN';
-    if (!isAdmin && me?.team !== project.team) {
+    const isAdmin = me?.role === 'ADMIN';
+    if (!me || (!isAdmin && me.team !== project.team)) {
       res.status(403).json({
         error: 'Nuk keni leje të shikoni PDF-në e një grupi tjetër.',
       });
@@ -333,6 +333,8 @@ export const downloadTeamProjectPdf = async (req: Request, res: Response): Promi
     res.setHeader('Content-Type', project.pdfMimeType || 'application/pdf');
     res.setHeader('Content-Disposition', `${disposition}; filename="${safeName}"`);
     res.setHeader('Content-Length', String(project.pdfData.length));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
     res.status(200).send(Buffer.from(project.pdfData));
   } catch (err) {
     console.error('[TeamController] downloadTeamProjectPdf error:', err);
@@ -364,7 +366,7 @@ export const deleteTeamProject = async (req: Request, res: Response): Promise<vo
       return;
     }
 
-    const isAdmin = me?.role === 'ADMIN' || req.user.role === 'ADMIN';
+    const isAdmin = me?.role === 'ADMIN';
     if (!isAdmin) {
       if (me?.team !== project.team) {
         res.status(403).json({ error: 'Nuk keni akses në këtë projekt.' });
